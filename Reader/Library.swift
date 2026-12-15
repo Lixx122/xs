@@ -196,6 +196,8 @@ enum Disk {
         defer { busy=false }
         let access=url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
+        // iCloud 云盘里还没下载到本地的文件：先触发下载并等它落地，否则后面复制会失败。
+        await fetchIfNeeded(url)
         do {
             // 先复制到应用自己的临时目录，绕开 iCloud 未下载、文件提供者未授权等读取失败。
             let copy=try? staged(url)
@@ -213,6 +215,17 @@ enum Disk {
         let dest=dir.appendingPathComponent(name)
         try FileManager.default.copyItem(at:url,to:dest)
         return dest
+    }
+    // iCloud 云盘里未下载的文件：触发下载并最多等 9 秒，下载好了再返回。
+    private func fetchIfNeeded(_ url:URL) async {
+        let key:URLResourceKey = .ubiquitousItemDownloadingStatusKey
+        guard let status = try? url.resourceValues(forKeys:[key]).ubiquitousItemDownloadingStatus,
+              status == .notDownloaded else { return }
+        try? FileManager.default.startDownloadingUbiquitousItem(at:url)
+        for _ in 0..<60 {
+            try? await Task.sleep(for:.milliseconds(150))
+            if let now = try? url.resourceValues(forKeys:[key]).ubiquitousItemDownloadingStatus, now == .current { return }
+        }
     }
     func remove(_ book:Book) {
         state.books.removeAll { $0.id==book.id }
@@ -333,6 +346,7 @@ extension Library {
             if access { folder.stopAccessingSecurityScopedResource() }
             busy=false;importStatus="正在载入"
         }
+        await fetchIfNeeded(folder)
         let scan=await Task.detached { ()->([URL],Int) in
             var urls=[URL](),errors=0
             let keys:[URLResourceKey]=[.isRegularFileKey,.isSymbolicLinkKey]

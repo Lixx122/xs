@@ -31,6 +31,17 @@ extension View {
     }
 }
 
+// 导入本地书籍允许的类型。
+// 必须带 .item 兜底：iOS 18 的文件选择器对抽象的 public.data 匹配不稳，
+// 扩展名不明或没有扩展名的文件会被判成不可选——文件照常显示，但点了没反应、选择器也不关。
+private let bookImportTypes:[UTType] = {
+    var types:[UTType] = [.item,.data,.epub,.pdf,.plainText,.text,.rtf,.zip]
+    for ext in LocalFile.bookExtensions.sorted() {
+        if let type=UTType(filenameExtension:ext), !types.contains(type) { types.append(type) }
+    }
+    return types
+}()
+
 struct Home:View {
     @Environment(Library.self) var library
     private enum Destination:Hashable { case find }
@@ -72,12 +83,16 @@ struct Home:View {
         .sheet(item:$library.details,onDismiss:{
             if let pendingRead { library.open(pendingRead);self.pendingRead=nil }
         }) { book in BookDetails(original:book,onRead:{pendingRead=$0}) }
-        .fileImporter(isPresented:$picking,allowedContentTypes:[.data]) { result in
-            do {
-                let url = try result.get()
+        .fileImporter(isPresented:$picking,allowedContentTypes:bookImportTypes) { result in
+            switch result {
+            case .success(let url):
                 // 等文件选择器收起再开始导入，否则导入失败的提示会被正在消失的弹层吞掉。
                 Task { try? await Task.sleep(for:.milliseconds(320)); await library.importBook(url) }
-            } catch { library.message = error.localizedDescription }
+            case .failure(let error):
+                // 用户点「取消」不算错误，别弹报错框。
+                let ns=error as NSError
+                if ns.domain != NSCocoaErrorDomain || ns.code != NSUserCancelledError { library.message = error.localizedDescription }
+            }
         }
         .alert("纸舟",isPresented:Binding(get:{ library.message != nil },set:{if !$0 { library.message=nil }})) {
             Button("好") { library.message = nil }

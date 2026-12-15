@@ -76,6 +76,9 @@ struct Reader:View {
     @State private var aheadAt = Date.distantPast
     @State private var aheadToken = 0      // 让过期的落地回调失效
     @State private var dragCarry:CGFloat = 0
+    // 从菜单里切换章节后，短时间内锁住菜单：切换瞬间的误触不会把菜单关掉，可以连续切章。
+    @State private var menuLockUntil = Date.distantPast
+    private var menuLocked:Bool { Date() < menuLockUntil }
     private static let slideMax = 4
     @State private var paperSize:CGSize = .zero
     @State private var style:Typography
@@ -184,6 +187,9 @@ struct Reader:View {
         .modifier(ReadingMeter(book:book,visible:ready && !controls && panel == nil && error == nil,event:index*100000+page))
         .preferredColorScheme(style.paper == .night ? .dark:.light)
         .onChange(of:scenePhase) { _,phase in if phase != .active { syncScroll();library.flushPosition() } }
+        // 章节切换排版完成后，菜单锁再留 0.25 秒就放开：既能挡住切换瞬间的误触，
+        // 又不会让菜单长时间点不动。
+        .onChange(of:ready) { _,value in if value { menuLockUntil = Date().addingTimeInterval(0.25) } }
         .onDisappear { library.flushPosition() }
         .onChange(of:style) { old,value in
             if (old.paper == .night) != (value.paper == .night) {
@@ -532,8 +538,9 @@ struct Reader:View {
                     // Only the space strictly between the bars may dismiss the menu.
                     if controls && ready && error == nil {
                         Color.clear.contentShape(Rectangle())
-                            .onTapGesture { toggle() }
+                            .onTapGesture { if !menuLocked { toggle() } }
                             .gesture(DragGesture(minimumDistance:24).onEnded { value in
+                                guard !menuLocked else { return }
                                 let delta=value.translation
                                 guard abs(delta.height)>abs(delta.width) else { return }
                                 if delta.height < -45 { controls=false;panel = .settings }
@@ -555,7 +562,7 @@ struct Reader:View {
             VStack(spacing:8) {
             Text(title).lineLimit(1).font(.subheadline).foregroundStyle(.secondary)
             HStack(spacing:14) {
-                Button(fixed ? "上一页":"上一章") { jump(index-1) }.disabled(index==0)
+                Button(fixed ? "上一页":"上一章") { switchChapter(-1) }.disabled(index==0)
                 if fixed {
                     Slider(value:Binding(get:{ Double(index) },set:{ jump(Int($0)) }),in:0...Double(max(1,chapters.count-1)),step:1)
                         .disabled(chapters.count<2).accessibilityLabel("页码")
@@ -563,7 +570,7 @@ struct Reader:View {
                 Slider(value:Binding(get:{ Double(page) },set:{ setPage(Int($0)) }),in:0...Double(max(1,(pages?.ranges.count ?? 1)-1)),step:1)
                     .disabled((pages?.ranges.count ?? 1)<2).accessibilityLabel("本章页码")
                 }
-                Button(fixed ? "下一页":"下一章") { jump(index+1) }.disabled(index+1>=chapters.count)
+                Button(fixed ? "下一页":"下一章") { switchChapter(1) }.disabled(index+1>=chapters.count)
             }.font(.system(size:14))
             }.padding(.horizontal,18).padding(.vertical,14).crystal(RoundedRectangle(cornerRadius:26)).lens("position",in:glass)
             HStack(spacing:0) {
@@ -571,13 +578,22 @@ struct Reader:View {
                 tool("设置","slider.horizontal.3") { controls = false; panel = .settings }
                 tool(style.paper == .night ? "日间":"夜间",style.paper == .night ? "sun.max":"moon") { night() }
             }.crystal(Capsule()).lens("actions",in:glass)
-        }.glassGroup().padding(.horizontal,18).padding(.bottom,10)
+        }        .glassGroup().padding(.horizontal,18).padding(.bottom,10)
         .simultaneousGesture(DragGesture(minimumDistance:25).onEnded { g in
+            guard !menuLocked else { return }
             if abs(g.translation.height)>abs(g.translation.width) {
                 if g.translation.height < -44 { controls=false;panel = .settings }
                 if g.translation.height > 44 { controls=false }
             }
         })
+    }
+    // 从菜单里切换章节：菜单保持打开，可以接着再点，连续切换章节。
+    // 切换时排版会重建（ready 短暂变 false、工具栏高度跟着章节名变化），
+    // 这一瞬间落在空白处的点击/拖动不再关闭菜单。
+    private func switchChapter(_ delta:Int) {
+        controls = true
+        menuLockUntil = Date().addingTimeInterval(1.5)
+        jump(index+delta)
     }
     func tool(_ title:String,_ symbol:String,_ action:@escaping ()->Void)->some View {
         Button(action:action) {
