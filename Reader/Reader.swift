@@ -1190,10 +1190,12 @@ struct ReaderContents:View {
     var body:some View {
         VStack(spacing:0) {
             HStack(spacing:16) {
-                Cover(book:book).frame(width:50,height:72)
-                VStack(alignment:.leading,spacing:7) {
-                    Text(book.title).font(.system(size:21,weight:.semibold,design:.serif)).lineLimit(2)
-                    if !book.author.isEmpty { Text(book.author).font(.subheadline).foregroundStyle(.secondary).lineLimit(1) }
+                if !bookmarks {
+                    Cover(book:book).frame(width:50,height:72)
+                    VStack(alignment:.leading,spacing:7) {
+                        Text(book.title).font(.system(size:21,weight:.semibold,design:.serif)).lineLimit(2)
+                        if !book.author.isEmpty { Text(book.author).font(.subheadline).foregroundStyle(.secondary).lineLimit(1) }
+                    }
                 }
                 Spacer(minLength:0)
                 Button(action:close) {
