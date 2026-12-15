@@ -79,6 +79,9 @@ struct Reader:View {
     // 从菜单里切换章节后，短时间内锁住菜单：切换瞬间的误触不会把菜单关掉，可以连续切章。
     @State private var menuLockUntil = Date.distantPast
     private var menuLocked:Bool { Date() < menuLockUntil }
+    // 阅读菜单右上角「…」：先弹出「全文搜索」小卡片，点选项后再整页滑入搜索页
+    @State private var moreOpen=false
+    @State private var searching=false
     private static let slideMax = 4
     @State private var paperSize:CGSize = .zero
     @State private var style:Typography
@@ -166,17 +169,41 @@ struct Reader:View {
             if ready && !rolling && !curling && !controls && panel == nil && error == nil {
                 touchView.transition(.identity)
             }
-            if !hasRead && !controls && ready {
-                note(turnStyle == .vertical ? "上下连续滚动，轻点中间打开菜单":"左右滑动翻页，上滑打开菜单")
-                    .task { try? await Task.sleep(for:.seconds(3)); if !Task.isCancelled { hasRead = true } }
-            }
-            if !hint.isEmpty {
-                note(hint).id(hint).task { try? await Task.sleep(for:.seconds(1.3)); if !Task.isCancelled { hint = "" } }
-            }
+            // 提示条：出现/消失都带动画（淡入淡出 + 轻微上移）
+            ZStack {
+                if !hasRead && !controls && ready {
+                    note(turnStyle == .vertical ? "上下连续滚动，轻点中间打开菜单":"左右滑动翻页，上滑打开菜单")
+                        .task { try? await Task.sleep(for:.seconds(3)); if !Task.isCancelled { hasRead = true } }
+                }
+                if !hint.isEmpty {
+                    note(hint).id(hint).task { try? await Task.sleep(for:.seconds(1.3)); if !Task.isCancelled { hint = "" } }
+                }
+            }.animation(.linear(duration:0.36), value:hasRead)
+                .animation(.linear(duration:0.36), value:hint)
             if pinned && !controls && ready && lift==0 {
                 VStack { navigation;Spacer() }.zIndex(1)
             }
             menuLayer.zIndex(2)
+            // 书签红标：贴在屏幕最顶边，纯红小缎带（按截图比例 26×44，距右边 46）
+            ribbonLayer.zIndex(3)
+            // 右上角「…」弹出的「全文搜索」选项卡片
+            if moreOpen && controls && !searching {
+                Color.clear.contentShape(Rectangle()).ignoresSafeArea()
+                    .onTapGesture { withAnimation(.linear(duration:0.18)) { moreOpen=false } }
+                    .zIndex(4)
+                morePopup.transition(.opacity.combined(with:.offset(y:-10))).zIndex(5)
+            }
+            // 全文搜索页：整页从右侧滑入
+            if searching {
+                ReaderSearch(chapters:chapters,fixed:fixed,night:style.paper == .night,close:{
+                    withAnimation(.timingCurve(0.32,0,0.2,1,duration:0.44)) { searching=false }
+                },choose:{ chapter,offset in
+                    jump(chapter,offset:offset)
+                    withAnimation(.timingCurve(0.32,0,0.2,1,duration:0.44)) { searching=false; controls=false }
+                })
+                    .zIndex(6)
+                    .transition(.move(edge:.trailing))
+            }
         }.foregroundStyle(style.ink).buttonStyle(.plain).tint(.accentInk)
         #if os(iOS)
         .statusBarHidden(hideStatus)
@@ -515,21 +542,78 @@ struct Reader:View {
             }
     }
     private var navigation:some View {
-        HStack {
+        HStack(spacing:8) {
             Button(action:exitReader) {
                 Image(systemName:"chevron.left").frame(width:48,height:48).crystal(Circle(),press:true)
                     .frame(width:54,height:54).contentShape(Rectangle())
             }.accessibilityLabel("退出阅读").accessibilityIdentifier("reader.exit")
-            Spacer(minLength:4)
+            // 标题胶囊紧跟返回键，给右侧新增的「…」按钮留出位置，长标题自动截断
             Button { record();panel = .details } label:{
-                HStack(spacing:7) {
-                    Text(book.title).font(.system(size:15,weight:.medium)).lineLimit(1)
+                HStack(spacing:6) {
+                    Text(book.title).font(.system(size:15,weight:.medium)).lineLimit(1).truncationMode(.tail).frame(maxWidth:112,alignment:.leading)
                     Image(systemName:"chevron.down").font(.caption2.bold()).opacity(0.65)
-                }.padding(.horizontal,16).frame(height:44).crystal(Capsule(),press:true).contentShape(Capsule())
+                }.padding(.horizontal,14).frame(height:44).crystal(Capsule(),press:true).contentShape(Capsule())
             }.accessibilityLabel(book.title+"，书籍详情").accessibilityIdentifier("reader.details")
-            Spacer(minLength:4)
-            bookmarkButton
+            Spacer(minLength:0)
+            HStack(spacing:2) {
+                bookmarkButton
+                Button {
+                    withAnimation(.linear(duration:0.22)) { moreOpen.toggle() }
+                } label:{
+                    Image(systemName:"ellipsis").font(.system(size:19,weight:.semibold))
+                        .frame(width:48,height:48).crystal(Circle(),press:true)
+                        .frame(width:54,height:54).contentShape(Rectangle())
+                }.accessibilityLabel("更多").accessibilityIdentifier("reader.more").disabled(!ready)
+            }
         }.font(.system(size:19)).foregroundStyle(style.ink).padding(.horizontal,18).padding(.top,6).glassGroup()
+    }
+    // 「…」弹出的小卡片：只有一项「全文搜索」，点这一项才进入搜索页
+    private var morePopup:some View {
+        Button {
+            moreOpen=false
+            withAnimation(.timingCurve(0.32,0,0.2,1,duration:0.44)) { searching=true }
+        } label:{
+            HStack(spacing:11) {
+                ZStack {
+                    Circle().fill(Color.primary.opacity(0.06)).frame(width:34,height:34)
+                    Image(systemName:"magnifyingglass").font(.system(size:16,weight:.semibold))
+                }
+                VStack(alignment:.leading,spacing:2) {
+                    Text("全文搜索").font(.system(size:14.5,weight:.semibold))
+                    Text("搜索全书内容").font(.system(size:11.5)).foregroundStyle(.secondary)
+                }
+                Spacer(minLength:0)
+            }.padding(.horizontal,12).padding(.vertical,10)
+                .contentShape(RoundedRectangle(cornerRadius:11,style:.continuous))
+        }.buttonStyle(.plain)
+            .frame(width:212)
+            .background(alignment:.topTrailing) {
+                RoundedRectangle(cornerRadius:3,style:.continuous).fill(.regularMaterial)
+                    .frame(width:12,height:12).rotationEffect(.degrees(45)).offset(x:-17,y:-6)
+            }
+            .background(.regularMaterial,in:RoundedRectangle(cornerRadius:16,style:.continuous))
+            .overlay(RoundedRectangle(cornerRadius:16,style:.continuous).stroke(Color.primary.opacity(0.07),lineWidth:1))
+            .shadow(color:.black.opacity(0.18),radius:16,y:8)
+            .padding(.top,62).padding(.trailing,10)
+            .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topTrailing)
+    }
+    // 红标：纯红色（#d23e3c）燕尾小缎带，从屏幕顶部滑下／向上收回
+    private var ribbonShown:Bool {
+        ready && !controls && lift==0 && panel == nil && !searching && !pinned && error == nil && pageMark != nil
+    }
+    private var ribbonLayer:some View {
+        GeometryReader { _ in
+            RibbonShape()
+                .fill(Color(hex:0xd23e3c))
+                .frame(width:26,height:44)
+                .shadow(color:Color(hex:0x96241a).opacity(0.2),radius:1.5,y:2)
+                .frame(maxWidth:.infinity,alignment:.trailing)
+                .padding(.trailing,46)
+                .offset(y:ribbonShown ? 0:-46)
+                .animation(ribbonShown ? .timingCurve(0.22,1.18,0.36,1,duration:0.44):.linear(duration:0.28),value:ribbonShown)
+        }.ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
     @ViewBuilder private var menuLayer:some View {
             if controls || !ready || lift>0 {
@@ -552,10 +636,15 @@ struct Reader:View {
                     .offset(y:controls || !ready ? 0:60*(1-lift))
                     .allowsHitTesting(panel == nil && (controls || !ready))
                     .transition(.opacity)
+                    // 不管从哪条路径开关菜单（点击、滑动、目录、设置），都走同一套淡入淡出
+                    .animation(.linear(duration:0.34), value:controls)
+                    .animation(.linear(duration:0.34), value:lift)
             }
     }
     func note(_ text:String)->some View {
-        VStack { Spacer(); Text(text).font(.system(size:13)).foregroundStyle(.white).padding(12).background(.black.opacity(0.76),in:Capsule()).padding(.bottom,55) }.allowsHitTesting(false)
+        VStack { Spacer(); Text(text).font(.system(size:13)).foregroundStyle(.white).padding(12).background(.black.opacity(0.76),in:Capsule()).padding(.bottom,55) }
+            .allowsHitTesting(false)
+            .transition(.opacity.combined(with:.move(edge:.bottom)))
     }
     private var toolbar:some View {
         VStack(spacing:12) {
@@ -660,7 +749,7 @@ struct Reader:View {
         if style.paper == .night { style.paper = previousPaper }
         else { previousPaper = style.paper; style.paper = .night }
     }
-    func toggle() { syncScroll();withAnimation(.easeOut(duration:0.16)) { controls.toggle() } }
+    func toggle() { syncScroll(); if controls { moreOpen=false }; withAnimation(.linear(duration:0.34)) { controls.toggle() } }
     func jump(_ dest:Int,last:Bool = false,offset:Int=0) {
         guard chapters.indices.contains(dest) else { return }
         cross=nil;crossOffset=0;drag=0;coverBusy=false
@@ -887,6 +976,174 @@ extension Typography {
 }
 
 private let ribbonColor=Color(hex:0xd85548)
+
+// 书签红标：贴屏幕上边的纯红燕尾小缎带（底部 V 形缺口，顶点在高度 81% 处）
+private struct RibbonShape:Shape {
+    func path(in rect:CGRect)->Path {
+        var p=Path()
+        p.move(to:CGPoint(x:rect.minX,y:rect.minY))
+        p.addLine(to:CGPoint(x:rect.maxX,y:rect.minY))
+        p.addLine(to:CGPoint(x:rect.maxX,y:rect.maxY))
+        p.addLine(to:CGPoint(x:rect.midX,y:rect.minY+rect.height*0.81))
+        p.addLine(to:CGPoint(x:rect.minX,y:rect.maxY))
+        p.closeSubpath()
+        return p
+    }
+}
+
+// 全文搜索页：从右侧整页滑入，逐章搜索并列出命中片段，点结果跳到对应章节与位置
+private struct ReaderSearchHit:Identifiable {
+    let id=UUID()
+    let chapter:Int
+    let offset:Int
+    let title:String
+    let before:String
+    let hit:String
+    let after:String
+}
+struct ReaderSearch:View {
+    let chapters:[Chapter]
+    let fixed:Bool
+    let night:Bool
+    let close:()->Void
+    let choose:(Int,Int)->Void
+    @State private var query=""
+    @State private var found=[ReaderSearchHit]()
+    @State private var state="输入关键词，搜索全书内容"
+    @State private var searchTask:Task<Void,Never>?
+    @FocusState private var focused:Bool
+    private var page:Color { night ? Color(hex:0x17191e):Color.white }
+    private var ink:Color { night ? Color(hex:0xbfc2c7):Color(hex:0x172231) }
+    private var sub:Color { night ? Color(hex:0x8b96a4):Color(hex:0x768291) }
+    private var soft:Color { night ? Color(hex:0x232a31):Color(hex:0xedf1f6) }
+    private var hair:Color { ink.opacity(0.14) }
+    private var red:Color { night ? Color(hex:0xff6b5e):Color(hex:0xd9533f) }
+    var body:some View {
+        VStack(spacing:0) {
+            HStack(spacing:8) {
+                Button { focused=false; close() } label:{
+                    Image(systemName:"chevron.left").font(.system(size:20,weight:.medium))
+                        .frame(width:38,height:38).contentShape(Rectangle())
+                }.accessibilityLabel("返回")
+                HStack(spacing:8) {
+                    Image(systemName:"magnifyingglass").font(.system(size:16,weight:.medium)).foregroundStyle(sub)
+                    TextField("搜索全书内容",text:$query)
+                        .textFieldStyle(.plain).font(.system(size:15)).foregroundStyle(ink)
+                        .focused($focused)
+                        .submitLabel(.search)
+                        .autocorrectionDisabled()
+                        .onSubmit { run() }
+                    if !query.isEmpty {
+                        Button { clear() } label:{
+                            Image(systemName:"xmark.circle.fill").font(.system(size:16)).foregroundStyle(sub)
+                        }.accessibilityLabel("清空")
+                    }
+                }.padding(.horizontal,14).frame(height:44).background(soft,in:Capsule())
+                Button("清除") { clear() }.font(.system(size:13)).foregroundStyle(sub).padding(.vertical,8).padding(.horizontal,4)
+            }.padding(.horizontal,16).padding(.top,10).padding(.bottom,12)
+            Text(state).font(.system(size:13)).foregroundStyle(sub)
+                .frame(maxWidth:.infinity,alignment:.leading)
+                .padding(.horizontal,18).padding(.vertical,12)
+            ScrollView {
+                LazyVStack(spacing:0) {
+                    ForEach(found) { item in
+                        Button {
+                            focused=false
+                            choose(item.chapter,item.offset)
+                        } label:{
+                            VStack(alignment:.leading,spacing:6) {
+                                Text(item.title).font(.system(size:14,weight:.semibold)).foregroundStyle(ink).lineLimit(1)
+                                (Text(item.before)+Text(item.hit).bold().foregroundColor(red)+Text(item.after))
+                                    .font(.system(size:14)).lineSpacing(4)
+                                    .foregroundColor(sub)
+                                    .multilineTextAlignment(.leading)
+                                    .frame(maxWidth:.infinity,alignment:.leading)
+                            }
+                            .padding(.vertical,14).frame(maxWidth:.infinity,alignment:.leading)
+                            .overlay(alignment:.bottom){ Rectangle().fill(hair).frame(height:1) }
+                            .contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                }.padding(.horizontal,16).padding(.bottom,24)
+            }
+        }
+        .foregroundStyle(ink)
+        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
+        .background(page.ignoresSafeArea())
+        .task {
+            if fixed { state="图文书籍暂不支持全文搜索" }
+            try? await Task.sleep(for:.milliseconds(180))
+            if !Task.isCancelled { focused=true }
+        }
+        .onChange(of:query) { _,_ in schedule() }
+        .onDisappear { searchTask?.cancel() }
+    }
+    private func clear() {
+        query=""
+        found=[]
+        state=fixed ? "图文书籍暂不支持全文搜索":"输入关键词，搜索全书内容"
+        focused=true
+    }
+    private func schedule() {
+        searchTask?.cancel()
+        searchTask=Task {
+            try? await Task.sleep(for:.milliseconds(260))
+            guard !Task.isCancelled else { return }
+            run()
+        }
+    }
+    private func run() {
+        if fixed { found=[]; state="图文书籍暂不支持全文搜索"; return }
+        let q=query.trimmingCharacters(in:.whitespacesAndNewlines)
+        if q.isEmpty { found=[]; state="输入关键词，搜索全书内容"; return }
+        var out=[ReaderSearchHit]()
+        for n in chapters.indices {
+            out.append(contentsOf:matches(in:n,chapter:chapters[n],needle:q))
+        }
+        found=out
+        state=out.isEmpty ? "没有找到「\(q)」":"共找到 \(out.count) 处"
+    }
+    // 和 Typesetter 同一套正文归一化（逐行去空白、去空行，用单个换行拼接），跳转偏移才和正文排版一致
+    private func normalized(_ text:String)->String {
+        text.split(whereSeparator:{ $0 == "\n" || $0 == "\r" })
+            .map { String($0).clean }
+            .filter { !$0.isEmpty }
+            .joined(separator:"\n")
+    }
+    private func matches(in n:Int,chapter:Chapter,needle:String)->[ReaderSearchHit] {
+        let body=normalized(chapter.text)
+        guard !body.isEmpty else { return [] }
+        let ns=body as NSString
+        // 去掉换行后的平铺文本，以及每个 UTF-16 位置回正文的映射，用于点结果后跳到正确页
+        var units=[UInt16]()
+        var map=[Int]()
+        units.reserveCapacity(ns.length)
+        map.reserveCapacity(ns.length)
+        for k in 0..<ns.length {
+            let u=ns.character(at:k)
+            if u == 10 { continue }
+            units.append(u); map.append(k)
+        }
+        let flat=(String(decoding:units,as:UTF16.self) as NSString)
+        let need=(needle as NSString).length
+        guard need>0,flat.length>=need,units.count==map.count,!map.isEmpty else { return [] }
+        let start=(chapter.title as NSString).length+1
+        var out=[ReaderSearchHit]()
+        var from=0
+        while out.count<3,from<=flat.length-need {
+            let r=flat.range(of:needle,options:[.caseInsensitive],range:NSRange(location:from,length:flat.length-from))
+            if r.location==NSNotFound || r.length==0 { break }
+            let startFlat=r.location,endFlat=r.location+r.length
+            let b0=max(0,startFlat-22),a1=min(flat.length,endFlat+36)
+            let before=(b0>0 ? "…":"")+flat.substring(with:NSRange(location:b0,length:startFlat-b0))
+            let after=flat.substring(with:NSRange(location:endFlat,length:a1-endFlat))+(a1<flat.length ? "…":"")
+            let location=map[min(startFlat,map.count-1)]
+            out.append(ReaderSearchHit(chapter:n,offset:start+location,title:chapter.title,before:before,hit:flat.substring(with:r),after:after))
+            from=r.location+max(1,r.length)
+        }
+        return out
+    }
+}
 
 #if os(iOS)
 private struct ReaderBattery:View {

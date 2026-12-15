@@ -50,16 +50,18 @@ struct Home:View {
     @AppStorage("app.appearance") private var mode=AppAppearance.system
     @Environment(\.colorScheme) private var scheme
     @State private var pendingRead:Book?
-    @State private var folderPick=false
-    @State private var picking = false
+    // 只用一个文件选择器：同一个视图上挂两个 fileImporter 会互相抢，
+    // 表现为点「导入本地书籍」却弹出只能选文件夹的那个——文件能看到但点不动、选择器也不关。
+    @State private var importing=false
+    @State private var importFolder=false
     var body:some View {
         @Bindable var library = library
         NavigationStack(path:$path) {
             Group {
                 switch tab {
                 case .shelf:
-                    Shelf(find:{path.append(.find)},add:{picking=true},folder:{folderPick=true},onStats:{tab = .stats})
-                case .stats: ReadingStats(onBack:{ tab = .shelf })
+                    Shelf(find:{path.append(.find)},add:{ importFolder=false;importing=true },folder:{ importFolder=true;importing=true },onStats:{ withAnimation(.linear(duration:0.36)) { tab = .stats } })
+                case .stats: ReadingStats(onBack:{ withAnimation(.linear(duration:0.36)) { tab = .shelf } })
                 }
             }.frame(maxWidth:.infinity,maxHeight:.infinity).transition(.opacity)
             #if os(iOS)
@@ -74,20 +76,21 @@ struct Home:View {
             }
         }
         .tint(.accentInk)
-        .overlay { if library.busy { ImportStatus(message:library.importStatus) } }
-        .fileImporter(isPresented:$folderPick,allowedContentTypes:[.folder]) { result in
-            do {let url=try result.get();Task {try? await Task.sleep(for:.milliseconds(320));await library.importFolder(url)}}
-            catch {library.message=error.localizedDescription}
-        }
+        .overlay { if library.busy { ImportStatus(message:library.importStatus).transition(.opacity) } }
+        .animation(.linear(duration:0.32), value:library.busy)
         .preferredColorScheme(mode.scheme)
         .sheet(item:$library.details,onDismiss:{
             if let pendingRead { library.open(pendingRead);self.pendingRead=nil }
         }) { book in BookDetails(original:book,onRead:{pendingRead=$0}) }
-        .fileImporter(isPresented:$picking,allowedContentTypes:bookImportTypes) { result in
+        .fileImporter(isPresented:$importing,allowedContentTypes:importFolder ? [.folder]:bookImportTypes) { result in
+            let folder=importFolder
             switch result {
             case .success(let url):
                 // 等文件选择器收起再开始导入，否则导入失败的提示会被正在消失的弹层吞掉。
-                Task { try? await Task.sleep(for:.milliseconds(320)); await library.importBook(url) }
+                Task {
+                    try? await Task.sleep(for:.milliseconds(320))
+                    if folder { await library.importFolder(url) } else { await library.importBook(url) }
+                }
             case .failure(let error):
                 // 用户点「取消」不算错误，别弹报错框。
                 let ns=error as NSError
