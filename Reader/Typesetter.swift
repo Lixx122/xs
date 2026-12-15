@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 import CoreText
 import PhotosUI
 import ImageIO
@@ -77,9 +80,20 @@ enum ReadingFonts {
 enum Paper: Int, CaseIterable, Codable {
     case white, oat, fog, leaf, night
     var title:String { ["明亮","书纸","雾灰","浅青","夜间"][rawValue] }
-    var background:Color { Color(hex:[0xffffff,0xf6f1e6,0xe8e9eb,0xe0ece6,0x191b1e][rawValue]) }
+    var hexValue:Int { [0xffffff,0xf6f1e6,0xe8e9eb,0xe0ece6,0x191b1e][rawValue] }
+    var background:Color { Color(hex:hexValue) }
     var ink:Color { Color(hex:self == .night ? 0xb8bcc2 : 0x27282a) }
 }
+#if canImport(UIKit)
+extension Color {
+    // SwiftUI Color → 0xRRGGBB（自定义底色取色器用）
+    var hexValue:Int? {
+        var r:CGFloat=0,g:CGFloat=0,b:CGFloat=0,a:CGFloat=0
+        guard UIColor(self).getRed(&r,green:&g,blue:&b,alpha:&a) else { return nil }
+        return (Int((r*255).rounded())<<16)|(Int((g*255).rounded())<<8)|Int((b*255).rounded())
+    }
+}
+#endif
 struct Typography: Equatable, Codable {
     var font = 0
     var fontSchema:Int? = 2
@@ -93,9 +107,11 @@ struct Typography: Equatable, Codable {
     var marginTop:Double = 10
     var marginBottom:Double = 28
     var paper = Paper.white
+    // 自定义纸底色（0xRRGGBB）；nil 表示用预设纸张
+    var customBackground:Int? = nil
 
     enum CodingKeys: String, CodingKey {
-        case font, fontSchema, weight, size, kern, spacing, paragraphGap, margin, marginTop, marginBottom, paper
+        case font, fontSchema, weight, size, kern, spacing, paragraphGap, margin, marginTop, marginBottom, paper, customBackground
     }
 }
 extension Typography {
@@ -113,6 +129,20 @@ extension Typography {
         marginTop = try c.decodeIfPresent(Double.self,forKey:.marginTop) ?? 10
         marginBottom = try c.decodeIfPresent(Double.self,forKey:.marginBottom) ?? 28
         paper = try c.decodeIfPresent(Paper.self,forKey:.paper) ?? .white
+        customBackground = try c.decodeIfPresent(Int.self,forKey:.customBackground)
+    }
+}
+extension Typography {
+    // 纸底色：自定义底色优先，否则用预设纸张
+    var background:Color {
+        if let hex=customBackground { return Color(hex:hex) }
+        return paper.background
+    }
+    // 文字色：自定义底色偏暗时自动换成浅色字，保证看得清
+    var ink:Color {
+        guard let hex=customBackground else { return paper.ink }
+        let r=Double((hex>>16)&255), g=Double((hex>>8)&255), b=Double(hex&255)
+        return (0.299*r+0.587*g+0.114*b)/255 < 0.5 ? Paper.night.ink : Paper.white.ink
     }
 }
 struct PageLayout: Equatable {
@@ -159,7 +189,7 @@ struct Typesetter {
         paragraph.paragraphSpacing = style.paragraphGap ?? (style.spacing + 4)
         paragraph.firstLineHeadIndent = (style.size + style.kern)*2
         let names=faces ?? Self.families(style.font),family=names[0]
-        let color = style.paper.ink.cgColor ?? CGColor(gray:0.16,alpha:1)
+        let color = style.ink.cgColor ?? CGColor(gray:0.16,alpha:1)
         rule=color.copy(alpha:0.68) ?? color
         let titleSize=min(compact ? 22.0:30.0,max(22,style.size+8))
         let titleBase=CTFontCreateWithName(family as CFString,titleSize,nil)
@@ -345,16 +375,16 @@ enum WallpaperFile {
 }
 
 struct ReadingBackground:View {
-    let paper:Paper
+    let style:Typography
     let wallpaper:PageWallpaper
     var body:some View {
-        paper.background.overlay {
+        style.background.overlay {
             if wallpaper.enabled, let image = wallpaper.image {
                 GeometryReader { proxy in
                     Image(decorative:image,scale:1).resizable().scaledToFill()
                         .frame(width:proxy.size.width,height:proxy.size.height)
                         .clipped()
-                        .opacity(wallpaper.strength * (paper == .night ? 0.65:1))
+                        .opacity(wallpaper.strength * (style.paper == .night ? 0.65:1))
                 }
             }
         }.allowsHitTesting(false).accessibilityHidden(true)
@@ -390,9 +420,9 @@ struct BackgroundControls:View {
                     } else { Spacer() }
                     Button(wallpaper.enabled ? "纯色":"启用") { wallpaper.enabled.toggle() }.font(.subheadline)
                 }
-                ReadingBackground(paper:style.paper,wallpaper:wallpaper)
+                ReadingBackground(style:style,wallpaper:wallpaper)
                     .frame(height:68)
-                    .overlay { Text("浮生若梦，为欢几何？").font(.custom(ReadingFonts.selected(style.font).postscript,size:18)).foregroundStyle(style.paper.ink) }
+                    .overlay { Text("浮生若梦，为欢几何？").font(.custom(ReadingFonts.selected(style.font).postscript,size:18)).foregroundStyle(style.ink) }
                     .clipShape(RoundedRectangle(cornerRadius:12))
                     .overlay(RoundedRectangle(cornerRadius:12).stroke(.secondary.opacity(0.18),lineWidth:0.5))
             }
@@ -481,7 +511,7 @@ struct ReadingOptions:View {
     @AppStorage("reader.volume") private var volume=false
     @AppStorage("reader.bothNext") private var bothNext=false
     @AppStorage("reader.turnStyle") private var turnStyle=TurnStyle.smooth
-    @AppStorage("reader.slideMs") private var slideMs=300.0
+    @AppStorage("reader.slideMs") private var slideMs=330.0
     @Bindable var wallpaper:PageWallpaper
     @State private var chooseFont=false
     @State private var pickFont=false
@@ -529,7 +559,7 @@ struct ReadingOptions:View {
         .background((scheme == .dark ? Color(hex:0x121214):Color.white).ignoresSafeArea())
         .confirmationDialog("恢复默认阅读设置？",isPresented:$resetting,titleVisibility:.visible) {
             Button("恢复默认",role:.destructive) {
-                style=Typography();pinned=false;hideStatus=false;hideFolio=false;bothNext=false;volume=false;turnStyle = .smooth;slideMs=300;wallpaper.reset()
+                style=Typography();pinned=false;hideStatus=false;hideFolio=false;bothNext=false;volume=false;turnStyle = .smooth;slideMs=330;wallpaper.reset()
             }
         }
     }
@@ -600,6 +630,21 @@ struct ReadingOptions:View {
             Text("阅读背景").font(.headline)
             paperStrip
             BackgroundControls(style:style,wallpaper:wallpaper)
+            #if os(iOS)
+            HStack {
+                Text("自定义底色")
+                Spacer()
+                ColorPicker("自定义底色", selection:Binding(
+                    get:{ Color(hex:style.customBackground ?? style.paper.hexValue) },
+                    set:{ picked in style.customBackground=picked.hexValue }), supportsOpacity:false)
+                    .labelsHidden()
+            }.frame(minHeight:46)
+            if style.customBackground != nil {
+                Button("恢复预设底色") { style.customBackground=nil }.font(.subheadline)
+            }
+            Text("选一种颜色做阅读页底色；文字颜色会按深浅自动调整。上面 5 种纸张与图片背景仍然可用。")
+                .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            #endif
         }.toggleStyle(.switch)
     }
     private var typography:some View {

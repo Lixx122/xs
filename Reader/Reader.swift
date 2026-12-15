@@ -56,6 +56,15 @@ struct Reader:View {
     // 跨章整页覆盖：旧章当前页原地不动 + 新章首页(或上一章末页)整页盖入
     @State private var cross:CrossTurn?
     @State private var crossOffset:CGFloat = 0
+    // 平滑翻页「传送带」：ahead 是已排队的目标页数（0=静止，正=往后，负=往前）。
+    // 连点时不再丢掉后续点击，而是把目标再推一页，从当前位置接着匀速滑，位移不会回零。
+    @State private var ahead = 0
+    @State private var aheadFrom = 0.0     // 当前这段动画的起点（页）
+    @State private var aheadSpan = 0.0     // 当前这段动画时长（秒）
+    @State private var aheadAt = Date.distantPast
+    @State private var aheadToken = 0      // 让过期的落地回调失效
+    @State private var dragCarry:CGFloat = 0
+    private static let slideMax = 4
     @State private var paperSize:CGSize = .zero
     @State private var style:Typography
     @State private var wallpaper = PageWallpaper()
@@ -68,7 +77,7 @@ struct Reader:View {
     @AppStorage("reader.bothNext") private var bothNext=false
     @AppStorage("reader.turnStyle") private var turnStyle=TurnStyle.smooth
     // 平滑翻页整页过渡时长（毫秒），默认 300（对齐起点视频的整页匀速平移）；在「翻页」设置中调节。
-    @AppStorage("reader.slideMs") private var slideMs=300.0
+    @AppStorage("reader.slideMs") private var slideMs=330.0
     private var turnDuration:Double { min(2,max(0.12,slideMs/1000)) }
     @AppStorage("readHint") private var hasRead = false
     private enum Panel:String,Identifiable {
@@ -87,6 +96,13 @@ struct Reader:View {
             UserDefaults.standard.set(true,forKey:"reader.qdSlide300")
             if UserDefaults.standard.double(forKey:"reader.slideMs")==200 {
                 UserDefaults.standard.set(300.0,forKey:"reader.slideMs")
+            }
+        }
+        // 对齐起点实测：整段翻页约 330ms（30fps 下 10 帧），把 300 一次性迁到 330
+        if !UserDefaults.standard.bool(forKey:"reader.qdSlide330") {
+            UserDefaults.standard.set(true,forKey:"reader.qdSlide330")
+            if UserDefaults.standard.double(forKey:"reader.slideMs")==300 {
+                UserDefaults.standard.set(330.0,forKey:"reader.slideMs")
             }
         }
         _controls = State(initialValue:showingMenu)
@@ -112,7 +128,7 @@ struct Reader:View {
     }
     var body:some View {
         ZStack {
-            ReadingBackground(paper:style.paper,wallpaper:wallpaper).ignoresSafeArea()
+            ReadingBackground(style:style,wallpaper:wallpaper).ignoresSafeArea()
                 .task { await wallpaper.restore() }
             // 仿真翻页时 paperView 仍保持挂载（负责排版与相邻章预取任务），仅隐藏，由整页卷页层覆盖显示
             paperView.opacity(curling && ready ? 0:1).allowsHitTesting(!(curling && ready))
@@ -146,7 +162,7 @@ struct Reader:View {
                 VStack { navigation;Spacer() }.zIndex(1)
             }
             menuLayer.zIndex(2)
-        }.foregroundStyle(style.paper.ink).buttonStyle(.plain).tint(.accentInk)
+        }.foregroundStyle(style.ink).buttonStyle(.plain).tint(.accentInk)
         #if os(iOS)
         .statusBarHidden(hideStatus)
         // 进入阅读界面时隐藏底部 Home 手势指示条（离开阅读页自动恢复）
@@ -225,20 +241,24 @@ struct Reader:View {
                         } else if let pages, pages.ranges.indices.contains(page) {
                             sliding(pages,proxy.size)
                             if let cross, let next=leaves[cross.to]?.layout, next.ranges.indices.contains(cross.toPage) {
-                                let sheet=style.paper.background.opacity(wallpaper.enabled ? 0:1)
+                                let sheet=style.background.opacity(wallpaper.enabled ? 0:1)
                                 ZStack {
                                     // 起点式整页平移：旧页与新章页并排首尾相接，一起横移
+                                    // 覆盖：向后翻时当前页移走、下一章首页在下面不动；
+                                    // 向前翻时上一章末页从左滑入盖住当前页
                                     PrintedPage(layout:pages,page:page).equatable()
                                         .frame(width:proxy.size.width,height:proxy.size.height)
                                         .background(sheet)
-                                        .offset(x:crossOffset)
+                                        .overlay(alignment:.topLeading) { runningHeader }
+                                        .overlay(alignment:.trailing) { if cross.direction>0 { edgeShade } }
+                                        .offset(x:cross.direction>0 ? crossOffset:0)
                                     PrintedPage(layout:next,page:cross.toPage).equatable()
                                         .frame(width:proxy.size.width,height:proxy.size.height)
                                         .background(sheet)
-                                        .overlay(alignment:cross.direction>0 ? .leading:.trailing) {
-                                            seamShade(cross.direction>0)
-                                        }
-                                        .offset(x:CGFloat(cross.direction)*proxy.size.width+crossOffset)
+                                        .overlay(alignment:.topLeading) { runningHeader }
+                                        .overlay(alignment:.trailing) { if cross.direction<0 { edgeShade } }
+                                        .zIndex(1)
+                                        .offset(x:cross.direction>0 ? 0:CGFloat(cross.direction)*proxy.size.width+crossOffset)
                                 }.zIndex(5)
                             }
                         } else { ProgressView() }
@@ -256,18 +276,7 @@ struct Reader:View {
                         #if os(iOS)
                         ReaderBattery()
                         #endif
-                    }.font(.system(size:11).monospacedDigit()).foregroundStyle(style.paper.ink.opacity(0.48)).frame(height:CGFloat(style.marginBottom))
-                }
-            }.overlay(alignment:.topLeading) {
-                if !pinned && !controls && panel==nil && ready {
-                    HStack(spacing:5) {
-                        Text("《"+book.title+"》").lineLimit(1)
-                        Text("·")
-                        Text(title).lineLimit(1).truncationMode(.middle)
-                        Spacer(minLength:0)
-                    }.font(.system(size:12)).foregroundStyle(style.paper.ink.opacity(0.48))
-                        .frame(maxWidth:.infinity,alignment:.leading)
-                        .frame(height:30).padding(.horizontal,6).allowsHitTesting(false)
+                    }.font(.system(size:11).monospacedDigit()).foregroundStyle(style.ink.opacity(0.48)).frame(height:CGFloat(style.marginBottom))
                 }
             }.padding(.horizontal,fixed ? 0:style.margin).frame(maxWidth:fixed ? .infinity:720)
     }
@@ -276,32 +285,75 @@ struct Reader:View {
         // 页与页首尾相接，整页翻动过程中不会露出缝隙。
         let stride=vertical ? size.height+12 : size.width
         // 起点式整页翻动：每页自带纸张底色，翻动时整页（纸张+文字）一起移动，而不是只有文字流动。
-        let sheet=style.paper.background.opacity(wallpaper.enabled ? 0:1)
-        return ForEach(max(0,page-1)..<min(page+2,layout.ranges.count),id:\.self) { number in
+        let sheet=style.background.opacity(wallpaper.enabled ? 0:1)
+        // 传送带：只渲染当前可见页与已排队目标页之间的窗口，连点也不会多出整章的视图。
+        let lo=max(0,min(page+min(0,ahead)-1,layout.ranges.count-1))
+        let hi=min(layout.ranges.count,max(lo+1,page+max(0,ahead)+2))
+        return ForEach(lo..<hi,id:\.self) { number in
             PrintedPage(layout:layout,page:number).equatable()
                 .frame(width:size.width,height:size.height)
                 .background(sheet)
-                // 新页前缘的淡阴影（对齐起点）：下一页从右进入时在左缘，上一页从左进入时在右缘
-                .overlay(alignment:number > page ? .leading:.trailing) {
-                    if !vertical && number != page { seamShade(number > page) }
-                }
+                .overlay(alignment:.topLeading) { runningHeader }
+                .overlay(alignment:.trailing) { coverShade(number) }
+                .zIndex(coverZ(number))
                 .offset(x:vertical ? 0:pageOffset(number,stride),
                         y:vertical ? pageOffset(number,stride):0)
                 .accessibilityHidden(number != page)
         }
     }
     // 起点式整页平移：每页按 (number-page)*整屏 并排，一起跟手位移；上下模式同样是整列平移
+    // 覆盖式翻页（拖动与点击共用）：页面堆叠在同一位置。
+    // 向后翻：当前页在最上层向左移走，下一页在下面原地露出；
+    // 向前翻：上一页在最上层从左滑入盖住当前页，当前页在下面不动。
     private func pageOffset(_ number:Int,_ stride:CGFloat)->CGFloat {
-        CGFloat(number-page)*stride+drag
+        guard coverActive else { return CGFloat(number-page)*stride+drag }
+        let u=coverU
+        if coverDir > 0 {
+            let k=number-page
+            return -stride*CGFloat(min(1,max(0,u-Double(k))))
+        }
+        if number == page { return 0 }
+        let k=page-1-number
+        return -stride*CGFloat(1-min(1,max(0,u-Double(k))))
     }
-    // 新页前缘的淡阴影：紧贴接缝起、向新页内部约 14pt 淡出（起点视频实测约 3.5% 屏宽、中心约 14% 黑）
-    private func seamShade(_ enteringFromRight:Bool)->some View {
-        let dark=Color.black.opacity(style.paper == .night ? 0.42:0.14)
-        return LinearGradient(colors: enteringFromRight ? [dark,Color.black.opacity(0)]:[Color.black.opacity(0),dark],
-                              startPoint:.leading,endPoint:.trailing)
-            .frame(width:14)
+    private var coverActive:Bool { ahead != 0 || drag != 0 }
+    private var coverDir:Int { ahead != 0 ? (ahead > 0 ? 1:-1) : (drag < 0 ? 1:-1) }
+    private var coverU:Double {
+        if ahead != 0 { return presentedAhead() }
+        return Double(-drag/max(1,paperSize.width))
+    }
+    // 层级：向后翻时越靠近当前页越靠上；向前翻时越远的上一页越靠上，当前页垫底
+    private func coverZ(_ number:Int)->Double {
+        guard coverActive else { return 0 }
+        if coverDir > 0 { return Double(page-number) }
+        if number == page { return -1 }
+        return Double(page-number)
+    }
+    // 上面那一页在右缘之外投下的淡阴影（对齐起点实测：约 16pt，由 16% 黑线性淡出）
+    @ViewBuilder private var edgeShade:some View {
+        LinearGradient(colors:[Color.black.opacity(style.paper == .night ? 0.38:0.16), Color.black.opacity(0)],
+                       startPoint:.leading, endPoint:.trailing)
+            .frame(width:16)
+            .offset(x:16)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
+    }
+    // 只有「会移动的那一页」带阴影；不动的那一层在下面，不会被投到
+    @ViewBuilder private func coverShade(_ number:Int)->some View {
+        if coverActive && ((coverDir > 0 && number >= page) || (coverDir < 0 && number < page)) { edgeShade }
+    }
+    // 页眉：跟随每一页一起移动（对齐起点：翻页时页眉跟着纸走，不是钉在屏幕顶上）
+    @ViewBuilder private var runningHeader:some View {
+        if !pinned && !controls && panel==nil && ready {
+            HStack(spacing:5) {
+                Text("《"+book.title+"》").lineLimit(1)
+                Text("·")
+                Text(title).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength:0)
+            }.font(.system(size:12)).foregroundStyle(style.ink.opacity(0.48))
+                .frame(maxWidth:.infinity,alignment:.leading)
+                .frame(height:30).padding(.horizontal,6).allowsHitTesting(false)
+        }
     }
     @ViewBuilder private var touchView:some View {
             if error == nil {
@@ -319,14 +371,54 @@ struct Reader:View {
                             if (abs(d.height)>abs(d.width)) == vertical {
                                 let distance=vertical ? d.height:d.width
                                 let blocked=(page==0 && distance>0) || (page+1==pages?.ranges.count && distance<0)
+                                // 章节边界：相邻章已经排好版时，直接把那一页跟着手指拖出来（像实体书，
+                                // 下面那页一直在），不用先只微移、松手后再播一段滑入动画。
+                                if !vertical && blocked && turnStyle == .smooth && !reduceMotion && paperSize.width>0,
+                                   let next=crossReady(distance<0 ? 1:-1) {
+                                    aheadToken+=1;ahead=0;aheadFrom=0;aheadSpan=0;dragCarry=0;drag=0
+                                    let w=paperSize.width
+                                    cross=next
+                                    crossOffset=max(-w,min(w,distance))
+                                    lift=0
+                                    return
+                                }
+                                if cross != nil { cross=nil;crossOffset=0 }
+                                // 上一次点击的整页平移还没走完时，直接用「当前已滑出的位移」当起点，
+                                // 手指一按就抓住画面继续跟手拖，不会跳回去。
+                                if ahead != 0 {
+                                    dragCarry = -CGFloat(presentedAhead())*max(1,paperSize.width)
+                                    aheadToken+=1;ahead=0;aheadFrom=0;aheadSpan=0
+                                }
+                                // 不设橡皮筋阻力：章界处相邻章已排好就整页跟手；还在排版就先保持原位，
+                                // 排好后下一次拖动回调立刻接上（位移连续，不会先走一截再弹）。
+                                let neighbor=blocked && !vertical && turnStyle == .smooth && chapters.indices.contains(index+(distance<0 ? 1:-1))
                                 if !reduceMotion && (turnStyle == .smooth || vertical) {
-                                    drag=distance*(blocked ? 0.17:1)
+                                    drag = neighbor ? dragCarry : dragCarry+distance*(blocked ? 0.17:1)
                                 }
                                 lift=0
                             } else if !vertical { lift=min(1,max(0,-d.height/110)) }
                         }.onEnded { v in
                             let d=v.predictedEndTranslation
                             hasRead=true
+                            // 章节边界拖动的收尾：拖出的位移过半或够快就翻到相邻章，否则弹回原页
+                            if let c=cross, !coverBusy {
+                                let w=max(1,paperSize.width)
+                                let travel=abs(crossOffset)/w
+                                let projected=abs(v.predictedEndTranslation.width)/w
+                                let commit=travel>0.35 || (travel>0.12 && projected>0.5)
+                                let target=commit ? -CGFloat(c.direction)*w : 0
+                                let remain=min(1,abs(target-crossOffset)/w)
+                                let ms=max(0.08,min(0.6,turnDuration*Double(max(0.05,remain))))
+                                aheadToken+=1
+                                let token=aheadToken
+                                withAnimation(.linear(duration:ms)) { crossOffset=target }
+                                DispatchQueue.main.asyncAfter(deadline:.now()+ms+0.015) {
+                                    guard token == aheadToken, let done=cross else { return }
+                                    cross=nil;crossOffset=0;drag=0;lift=0
+                                    if commit { jump(done.to,last:done.direction<0) }
+                                }
+                                return
+                            }
                             if turnStyle == .vertical {
                                 if abs(d.height)>abs(d.width) && abs(d.height)>58 { turn(d.height<0 ? 1:-1) }
                             } else if abs(d.height)>abs(d.width) {
@@ -338,7 +430,8 @@ struct Reader:View {
                                 if coverSwipe(delta) { lift=0; return }
                                 turn(delta)
                             }
-                            withAnimation(reduceMotion || turnStyle == .instant ? nil:.linear(duration:min(0.9,turnDuration))) { drag=0;lift=0 }
+                            let backMs = reduceMotion || turnStyle == .instant ? 0.0 : min(0.9,turnDuration)
+                            withAnimation(reduceMotion || turnStyle == .instant ? nil:.linear(duration:backMs)) { drag=0;lift=0;dragCarry=0 }
                         })
                         .accessibilityHidden(true)
                 }
@@ -359,7 +452,7 @@ struct Reader:View {
             }.accessibilityLabel(book.title+"，书籍详情").accessibilityIdentifier("reader.details")
             Spacer(minLength:4)
             bookmarkButton
-        }.font(.system(size:19)).foregroundStyle(style.paper.ink).padding(.horizontal,18).padding(.top,6).glassGroup()
+        }.font(.system(size:19)).foregroundStyle(style.ink).padding(.horizontal,18).padding(.top,6).glassGroup()
     }
     @ViewBuilder private var menuLayer:some View {
             if controls || !ready || lift>0 {
@@ -438,7 +531,7 @@ struct Reader:View {
                 } else {
                     Image(systemName:"bookmark").transition(.opacity)
                 }
-            }.foregroundStyle(style.paper.ink).frame(width:48,height:48).crystal(Circle())
+            }.foregroundStyle(style.ink).frame(width:48,height:48).crystal(Circle())
                 .frame(width:54,height:54).contentShape(Rectangle())
         }.accessibilityLabel(saved ? "移除此页书签":"添加书签")
             .accessibilityIdentifier("reader.bookmark").disabled(!ready)
@@ -484,6 +577,7 @@ struct Reader:View {
     func jump(_ dest:Int,last:Bool = false,offset:Int=0) {
         guard chapters.indices.contains(dest) else { return }
         cross=nil;crossOffset=0;drag=0;coverBusy=false
+        aheadToken+=1;ahead=0;aheadFrom=0;aheadSpan=0;dragCarry=0
         anchor=last ? Int.max:offset
         index=dest;error=nil;request+=1
         page=pages?.page(for:anchor) ?? 0
@@ -495,27 +589,66 @@ struct Reader:View {
         if rolling {scrollHandle.view?.commit()}
         #endif
     }
-    // 整页平移：把 drag 线性推到整屏位移（旧页滑出、新页接上），到位后无动画切页并复位。
-    // 返回 true 表示已接管本次翻页；不满足条件（上下模式/瞬时/削弱动效/本章无相邻页）返回 false。
+    // 当前这段动画「已经滑到第几页」的估计值：动画是 linear，按时间线性插值即可，
+    // 连点续接靠它算出剩余距离，从而让每一段都保持同样的匀速（约 1 页 / 300ms）。
+    private func presentedAhead()->Double {
+        guard aheadSpan > 0.001 else { return Double(ahead) }
+        let k=min(1,max(0,Date().timeIntervalSince(aheadAt)/aheadSpan))
+        return aheadFrom+(Double(ahead)-aheadFrom)*k
+    }
+    // 整页平移：把 drag 线性推到「目标页数 × 整屏位移」（旧页滑出、新页接上），到位后无动画切页并复位。
+    // 连点时目标再加一页，从当前位置接着滑；返回 true 表示已接管本次翻页。
     private func coverSwipe(_ delta:Int)->Bool {
-        guard turnStyle == .smooth, !reduceMotion, !coverBusy, paperSize.width>0,
+        guard turnStyle == .smooth, !reduceMotion, paperSize.width>0,
               let pages, pages.ranges.indices.contains(page+delta) else { return false }
         let w=paperSize.width
-        let target=page+delta
-        let to = -CGFloat(delta)*w
-        let remain=max(0.02,min(1,abs(to-drag)/max(1,w)))
-        let ms=max(0.08,turnDuration*Double(remain))
-        coverBusy=true
-        withAnimation(.linear(duration:ms)) { drag=to }
-        DispatchQueue.main.asyncAfter(deadline:.now()+ms+0.012) {
-            coverBusy=false
-            drag=0
-            if page == target-delta { setPage(target) }
+        let now=Date()
+        let moving=ahead != 0
+        if moving {
+            // 传送带上限或已到章节末页：这一段先走完，不打断正在跑的位移。
+            guard abs(ahead)<Self.slideMax, pages.ranges.indices.contains(page+ahead+delta) else { return true }
+            let cur=presentedAhead()
+            let next=ahead+delta
+            let remain=max(0.02,abs(Double(next)-cur))
+            aheadFrom=cur;aheadAt=now;aheadSpan=max(0.08,min(1.2,turnDuration*remain));ahead=next
+            aheadToken+=1
+            let token=aheadToken
+            withAnimation(.linear(duration:aheadSpan)) { drag = -CGFloat(next)*w }
+            land(token,aheadSpan)
+            return true
         }
+        let from=CGFloat(presentedAhead())
+        let remain=max(0.02,min(1,abs(CGFloat(delta)-from)))
+        let ms=max(0.08,turnDuration*Double(remain))
+        aheadFrom=Double(from);aheadAt=now;aheadSpan=ms;ahead=delta
+        aheadToken+=1
+        let token=aheadToken
+        withAnimation(.linear(duration:ms)) { drag = -CGFloat(delta)*w }
+        land(token,ms)
         return true
     }
+    // 落地：位移走完后再无动画切页，视觉上位置不变，不会闪一下。
+    private func land(_ token:Int,_ span:Double) {
+        DispatchQueue.main.asyncAfter(deadline:.now()+span+0.01) {
+            guard token == aheadToken, ahead != 0, let pages,
+                  pages.ranges.indices.contains(page+ahead) else { return }
+            let dest=page+ahead
+            var t=Transaction();t.disablesAnimations=true
+            withTransaction(t) {
+                ahead=0;aheadFrom=0;aheadSpan=0;dragCarry=0;drag=0
+                setPage(dest)
+            }
+        }
+    }
+    // 相邻章是否已经排好版：排好了就能在拖动时直接把它那一页拖出来（和实体书一样，下面那页一直在）。
+    private func crossReady(_ delta:Int)->CrossTurn? {
+        let target=index+delta
+        guard chapters.indices.contains(target), let next=leaves[target]?.layout, !next.ranges.isEmpty else { return nil }
+        let toPage=delta<0 ? next.ranges.count-1:0
+        return CrossTurn(to:target,toPage:toPage,direction:delta)
+    }
     func turn(_ delta:Int) {
-        if cross != nil || coverBusy { return }
+        if cross != nil { return }
         #if os(iOS)
         if rolling {scrollHandle.view?.advance(delta,animated:!reduceMotion);return}
         #endif
@@ -530,12 +663,11 @@ struct Reader:View {
             let target=index+delta
             // 跨章：平滑模式下用整页平移衔接（旧页滑出、新章首页/上一章末页接上），不再瞬间切页。
             if turnStyle == .smooth && !reduceMotion && !vertical && paperSize.width>0,
-               let next=leaves[target]?.layout, !next.ranges.isEmpty {
-                let toPage=delta<0 ? next.ranges.count-1:0
+               let next=crossReady(delta) {
                 let width=paperSize.width
-                drag=0
+                drag=0;ahead=0;aheadFrom=0;aheadSpan=0;dragCarry=0;aheadToken+=1
                 coverBusy=true
-                cross=CrossTurn(to:target,toPage:toPage,direction:delta)
+                cross=next
                 crossOffset=0
                 DispatchQueue.main.async {
                     withAnimation(.linear(duration:turnDuration)) {
@@ -543,9 +675,9 @@ struct Reader:View {
                     }
                     DispatchQueue.main.asyncAfter(deadline:.now()+turnDuration+0.02) {
                         coverBusy=false
-                        guard let done=cross, done.to==target else { return }
+                        guard let done=cross, done.to==next.to else { return }
                         cross=nil;crossOffset=0
-                        jump(target,last:delta<0)
+                        jump(next.to,last:delta<0)
                     }
                 }
             } else {
@@ -931,7 +1063,7 @@ extension Reader {
         let pct=Int((min(1,max(0,frac))*100).rounded())
         let chapterTitle=chapters.indices.contains(pos.chapter) ? chapters[pos.chapter].title:book.title
         ZStack {
-            style.paper.background.ignoresSafeArea()
+            style.background.ignoresSafeArea()
             VStack(spacing:0) {
                 Color.clear.frame(height:CGFloat(pinned ? max(68.0,style.marginTop):style.marginTop+30))
                 GeometryReader { proxy in
@@ -946,7 +1078,7 @@ extension Reader {
                         Spacer()
                         Text(Date(),style:.time)
                         ReaderBattery()
-                    }.font(.system(size:11).monospacedDigit()).foregroundStyle(style.paper.ink.opacity(0.48)).frame(height:CGFloat(style.marginBottom))
+                    }.font(.system(size:11).monospacedDigit()).foregroundStyle(style.ink.opacity(0.48)).frame(height:CGFloat(style.marginBottom))
                 }
             }
             .padding(.horizontal,fixed ? 0:style.margin).frame(maxWidth:fixed ? .infinity:720)
@@ -957,7 +1089,7 @@ extension Reader {
                         Text("·")
                         Text(chapterTitle).lineLimit(1).truncationMode(.middle)
                         Spacer(minLength:0)
-                    }.font(.system(size:12)).foregroundStyle(style.paper.ink.opacity(0.48))
+                    }.font(.system(size:12)).foregroundStyle(style.ink.opacity(0.48))
                         .frame(maxWidth:.infinity,alignment:.leading)
                         .frame(height:30).padding(.horizontal,6).allowsHitTesting(false)
                 }

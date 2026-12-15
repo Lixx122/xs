@@ -79,7 +79,7 @@ struct Home:View {
                 Task { try? await Task.sleep(for:.milliseconds(320)); await library.importBook(url) }
             } catch { library.message = error.localizedDescription }
         }
-        .alert("见山",isPresented:Binding(get:{ library.message != nil },set:{if !$0 { library.message=nil }})) {
+        .alert("纸舟",isPresented:Binding(get:{ library.message != nil },set:{if !$0 { library.message=nil }})) {
             Button("好") { library.message = nil }
         } message:{ Text(library.message ?? "") }
         #if os(iOS)

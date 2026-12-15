@@ -312,7 +312,8 @@ struct Shelf: View {
     private func detail(_ b:Book)->String {
         if let title=b.lastChapterTitle, !title.isEmpty {
             let when = b.lastOpened > Date.distantPast ? relative(b.lastOpened):""
-            return "第\(b.chapter+1)章 "+title+(when.isEmpty ? "":" · \(when)")
+            // 只显示上次读到的章节名，不再重复「第 N 章」序号
+            return title+(when.isEmpty ? "":" · \(when)")
         }
         if let p=b.progress, p > 0 { return p >= 0.999 ? "已读完":"已读 \(Int(p*100))%" }
         return "尚未开始阅读"
