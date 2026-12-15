@@ -48,44 +48,71 @@ private struct CoverInk {
         let chars=Array(t)
         return chars.isEmpty ? "未命名":String(chars.prefix(5))
     }
+    static func full(_ title:String)->String {
+        var t=title
+        if let r=t.range(of:"^[a-z0-9][a-z0-9._-]*\\.[a-z]{2,}[@\\s:：·_-]*",options:.regularExpression) { t.removeSubrange(r) }
+        t=t.replacingOccurrences(of:"([：:，,。.！!？?、])\\s+",with:"$1",options:.regularExpression)
+        t=t.replacingOccurrences(of:"^\\s+|\\s+$",with:"",options:.regularExpression)
+        return t.isEmpty ? title:t
+    }
 }
 
 struct Cover: View {
+    @Environment(\.colorScheme) private var scheme
     let book: Book
+    var ratio:CGFloat=0.694
+    private var image:CGImage? {
+        book.coverFile.flatMap { ShelfImages.image(Disk.folder.appendingPathComponent($0)) }
+    }
     var body: some View {
-        Color.clear.aspectRatio(0.694,contentMode:.fit)
+        Color.clear.aspectRatio(ratio,contentMode:.fit)
             .overlay {
                 GeometryReader { g in
-                    let w=g.size.width
-                    let tone=CoverInk.tone(book.title,book.author)
-                    let short=CoverInk.short(book.title)
-                    let vertical=short.unicodeScalars.contains { $0.value >= 0x3400 && $0.value <= 0x9FFF }
-                    ZStack {
-                        LinearGradient(colors:[Color(hex:tone.top),Color(hex:tone.bottom)],startPoint:.topLeading,endPoint:.bottomTrailing)
-                        if let name=book.coverFile,
-                           let image=ShelfImages.image(Disk.folder.appendingPathComponent(name)) {
-                            Image(decorative:image,scale:1).resizable().scaledToFill()
-                                .frame(width:w,height:g.size.height).clipped()
-                        } else {
-                            Text(vertical ? short.map(String.init).joined(separator:"\n"):short)
-                                .font(.system(size:w*(vertical ? 0.182:0.155),weight:.semibold,design:.serif))
-                                .lineSpacing(w*0.026)
-                                .multilineTextAlignment(.center)
-                                .lineLimit(vertical ? 5:2)
-                                .minimumScaleFactor(0.6)
-                                .foregroundStyle(Color(hex:tone.ink))
-                                .frame(width:vertical ? w*0.72:w*0.8,alignment:.center)
-                                .padding(.top,w*0.075)
-                                .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
-                        }
-                        LinearGradient(stops:[.init(color:.black.opacity(0.16),location:0),.init(color:.clear,location:0.04),.init(color:.white.opacity(0.2),location:0.06),.init(color:.black.opacity(0.04),location:0.10),.init(color:.clear,location:0.16)],startPoint:.leading,endPoint:.trailing)
-                    }
+                    if let image { photo(image,size:g.size) } else { placeholder(size:g.size) }
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius:3))
-            .overlay(RoundedRectangle(cornerRadius:3).stroke(.black.opacity(0.06),lineWidth:0.5))
-            .shadow(color:.black.opacity(0.13),radius:3,x:0,y:2)
+            .clipShape(RoundedRectangle(cornerRadius:image == nil ? 6:3))
+            .overlay {
+                if image == nil {
+                    RoundedRectangle(cornerRadius:6).stroke(scheme == .dark ? Color.white.opacity(0.08):Color(hex:0xE6E8EB),lineWidth:1)
+                } else {
+                    RoundedRectangle(cornerRadius:3).stroke(.black.opacity(0.06),lineWidth:0.5)
+                }
+            }
+            .shadow(color:.black.opacity(image == nil ? 0.07:0.13),radius:image == nil ? 2:3,y:2)
             .accessibilityHidden(true)
+    }
+    private func photo(_ image:CGImage,size:CGSize)->some View {
+        let w=size.width
+        let tone=CoverInk.tone(book.title,book.author)
+        return ZStack {
+            LinearGradient(colors:[Color(hex:tone.top),Color(hex:tone.bottom)],startPoint:.topLeading,endPoint:.bottomTrailing)
+            Image(decorative:image,scale:1).resizable().scaledToFill()
+                .frame(width:w,height:size.height).clipped()
+            LinearGradient(stops:[.init(color:.black.opacity(0.16),location:0),.init(color:.clear,location:0.04),.init(color:.white.opacity(0.2),location:0.06),.init(color:.black.opacity(0.04),location:0.10),.init(color:.clear,location:0.16)],startPoint:.leading,endPoint:.trailing)
+        }
+    }
+    // 无封面本地书：浅灰文字占位封面（左上书名、底部 - TXT -），列表/图墙/详情统一
+    private func placeholder(size:CGSize)->some View {
+        let w=size.width
+        let dark=scheme == .dark
+        return ZStack(alignment:.topLeading) {
+            LinearGradient(colors:dark ? [Color(hex:0x242C33),Color(hex:0x1D242A)]:[Color(hex:0xF8F9FA),Color(hex:0xF1F2F4)],startPoint:.top,endPoint:.bottom)
+            Text(CoverInk.full(book.title))
+                .font(.system(size:max(w*0.132,8.4),weight:.medium))
+                .lineSpacing(max(w*0.033,2.4))
+                .lineLimit(4)
+                .multilineTextAlignment(.leading)
+                .foregroundStyle(Color(hex:dark ? 0x9AA4AE:0x6F7175))
+                .frame(width:w*0.82,alignment:.leading)
+                .padding(.leading,w*0.10).padding(.top,w*0.085)
+            Text("- TXT -")
+                .font(.system(size:max(w*0.104,6.4),weight:.medium))
+                .tracking(max(w*0.008,0.4))
+                .foregroundStyle(Color(hex:dark ? 0x64707C:0xA5A7AB))
+                .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.bottom)
+                .padding(.bottom,w*0.085)
+        }.frame(width:w,height:size.height)
     }
 }
 
@@ -262,12 +289,15 @@ struct Shelf: View {
     @State private var remove: Book?
     @State private var order = 0
     @State private var managing = false
+    @State private var settingsOpen = false
+    @AppStorage("shelf.wall") private var wallMode = false
     let find: ()->Void
     let add: ()->Void
     let folder: ()->Void
     let onStats: ()->Void
 
     private var pageBG:Color { scheme == .dark ? Color(hex:0x0f151c) : Color(hex:0xf4f6f9) }
+    private var wallBG:Color { scheme == .dark ? Color(hex:0x0f151c) : Color.white }
     private var cardBG:Color { scheme == .dark ? Color(hex:0x1b232b) : Color.white }
     private var trackBG:Color { scheme == .dark ? Color.white.opacity(0.12) : Color(hex:0xE9EDF2) }
     private var controlBG:Color { scheme == .dark ? Color(hex:0x1f2a33) : Color.white }
@@ -299,6 +329,11 @@ struct Shelf: View {
     private func percentText(_ b:Book)->String {
         let p=progressValue(b)
         return p<=0 ? "未读":"\(Int((p*100).rounded()))%"
+    }
+    private func wallStatus(_ b:Book)->String {
+        let p=progressValue(b)
+        if p>=0.999 { return "已读完" }
+        return p>0 ? "已读 \(Int((p*100).rounded()))%":"未读"
     }
     private func subtitle(_ b:Book)->String {
         let author = b.author.isEmpty ? "未知作者":b.author
@@ -343,23 +378,9 @@ struct Shelf: View {
                 #if os(macOS)
                 .menuStyle(.borderlessButton).menuIndicator(.hidden)
                 #endif
-                Menu {
-                    Menu("外观",systemImage:"circle.lefthalf.filled") {
-                        Picker("外观",selection:Binding(get:{ mode },set:{ choice in
-                            UserDefaults.standard.removeObject(forKey:"reader.night")
-                            mode=choice
-                        })) {
-                            ForEach(AppAppearance.allCases,id:\.self) { Text($0.title).tag($0) }
-                        }
-                    }
-                    Picker("排序",selection:$order) {
-                        Text("最近阅读").tag(0); Text("书名").tag(1); Text("加入顺序").tag(2)
-                    }
-                } label: { circleButton { Image(systemName:"ellipsis").font(.system(size:20,weight:.bold)) } }
-                #if os(macOS)
-                .menuStyle(.borderlessButton).menuIndicator(.hidden)
-                #endif
-                .accessibilityLabel("书架设置")
+                Button { settingsOpen=true } label: {
+                    circleButton { Image(systemName:"ellipsis").font(.system(size:20,weight:.bold)) }
+                }.buttonStyle(.plain).accessibilityLabel("书架设置")
             }.buttonStyle(.plain)
         }.padding(.leading,20).padding(.trailing,16).padding(.top,8).padding(.bottom,12)
     }
@@ -408,7 +429,7 @@ struct Shelf: View {
         return ZStack(alignment:.topTrailing) {
             Button { library.open(b) } label: {
                 HStack(alignment:.center,spacing:12) {
-                    Cover(book:b).frame(width:52)
+                    Cover(book:b,ratio:0.75).frame(width:54)
                     VStack(alignment:.leading,spacing:0) {
                         Text(displayTitle(b)).font(.system(size:16.5,weight:.semibold)).lineLimit(1).minimumScaleFactor(0.86)
                             .padding(.trailing,managing ? 36:20)
@@ -447,25 +468,171 @@ struct Shelf: View {
             }
         }
     }
+    private let wallColumns:[GridItem]=Array(repeating:GridItem(.flexible(),spacing:18),count:3)
+    private var wallHeader:some View {
+        VStack(spacing:0) {
+            HStack(spacing:10) {
+                Text("书架").font(.system(size:29,weight:.bold)).tracking(-0.2)
+                Spacer(minLength:6)
+                HStack(spacing:4) {
+                    Button(action:find) {
+                        Image(systemName:"magnifyingglass").font(.system(size:20,weight:.medium))
+                            .frame(width:40,height:40).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel("搜索书架")
+                    Menu {
+                        Button("导入本地书籍",systemImage:"doc.badge.plus",action:add)
+                        Button("导入文件夹",systemImage:"folder.badge.plus",action:folder)
+                    } label: {
+                        Image(systemName:"plus").font(.system(size:20,weight:.medium))
+                            .frame(width:40,height:40).contentShape(Rectangle())
+                    }
+                    #if os(macOS)
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden)
+                    #endif
+                    .accessibilityLabel("导入书籍")
+                    Button { settingsOpen=true } label: {
+                        Image(systemName:"ellipsis").font(.system(size:20,weight:.bold))
+                            .frame(width:40,height:40).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel("书架设置")
+                }.foregroundStyle(.primary).padding(.trailing,-9)
+            }.padding(.horizontal,24).padding(.top,4).padding(.bottom,14)
+            HStack(spacing:10) {
+                Button(action:onStats) {
+                    HStack(spacing:5) {
+                        Text("今日阅读 \(todayMinutes) 分钟")
+                        Image(systemName:"chevron.right").font(.system(size:11,weight:.semibold)).opacity(0.62)
+                    }.font(.system(size:13,weight:.medium)).foregroundStyle(.primary)
+                    .padding(.horizontal,14).padding(.vertical,8)
+                    .background(scheme == .dark ? Color(hex:0x1F2A33):Color(hex:0xF3F4F6),in:Capsule())
+                }.buttonStyle(.plain)
+                Spacer(minLength:6)
+                HStack(spacing:9) {
+                    Button("统计",action:onStats).buttonStyle(.plain)
+                    Rectangle().fill(Color.primary.opacity(0.14)).frame(width:1,height:11)
+                    Menu {
+                        Picker("排序",selection:$order) {
+                            Text("最近阅读").tag(0); Text("书名").tag(1); Text("加入顺序").tag(2)
+                        }
+                    } label: {
+                        HStack(spacing:3) {
+                            Text(orderTitle).font(.system(size:13))
+                            Text(orderArrow).font(.system(size:11,weight:.semibold))
+                        }
+                    }
+                    #if os(macOS)
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden)
+                    #endif
+                    .fixedSize()
+                    Rectangle().fill(Color.primary.opacity(0.14)).frame(width:1,height:11)
+                    Button(managing ? "完成":"管理") { managing.toggle() }.buttonStyle(.plain)
+                }.font(.system(size:13.5)).foregroundStyle(.primary)
+            }.padding(.horizontal,24).padding(.bottom,14)
+        }
+    }
+    private func wallCard(_ b:Book)->some View {
+        ZStack(alignment:.topTrailing) {
+            Button { library.open(b) } label: {
+                VStack(alignment:.leading,spacing:0) {
+                    Cover(book:b,ratio:0.75).frame(maxWidth:.infinity)
+                    Text(displayTitle(b)).font(.system(size:15.5,weight:.semibold)).lineLimit(2)
+                        .multilineTextAlignment(.leading).foregroundStyle(.primary).padding(.top,10)
+                    Text(wallStatus(b)).font(.system(size:12.5)).foregroundStyle(.secondary).lineLimit(1).padding(.top,4)
+                }.frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if managing {
+                Button { remove=b } label: {
+                    Image(systemName:"minus").font(.system(size:13,weight:.bold)).foregroundStyle(.white)
+                        .frame(width:26,height:26).background(Color.black.opacity(0.55),in:Circle())
+                }.buttonStyle(.plain).accessibilityLabel("移出书架").padding(.top,6).padding(.trailing,6)
+            }
+        }
+    }
     var body: some View {
         VStack(spacing:0) {
-            header
-            tabs
-            if library.state.books.isEmpty {
-                ImportShelf(file:add,folder:folder)
+            if wallMode {
+                wallHeader
+                if library.state.books.isEmpty {
+                    ImportShelf(file:add,folder:folder)
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns:wallColumns,spacing:26) {
+                            ForEach(sorted) { b in wallCard(b) }
+                        }.padding(.horizontal,24).padding(.top,4).padding(.bottom,30)
+                    }.scrollIndicators(.hidden)
+                }
             } else {
-                ScrollView {
-                    LazyVStack(spacing:10) {
-                        ForEach(sorted) { b in card(b) }
-                    }.padding(.horizontal,16).padding(.top,2).padding(.bottom,30)
-                }.scrollIndicators(.hidden)
+                header
+                tabs
+                if library.state.books.isEmpty {
+                    ImportShelf(file:add,folder:folder)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing:10) {
+                            ForEach(sorted) { b in card(b) }
+                        }.padding(.horizontal,16).padding(.top,2).padding(.bottom,30)
+                    }.scrollIndicators(.hidden)
+                }
             }
         }
         .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
-        .background(pageBG.ignoresSafeArea())
+        .background((wallMode ? wallBG:pageBG).ignoresSafeArea())
+        .sheet(isPresented:$settingsOpen) {
+            ShelfSettingsSheet(wall:$wallMode,mode:$mode,order:$order)
+                #if os(iOS)
+                .presentationDetents([.height(340)])
+                .presentationDragIndicator(.visible)
+                #endif
+        }
         .confirmationDialog("移出《\(remove?.title ?? "")》？",isPresented:Binding(get:{remove != nil},set:{if !$0 {remove=nil}}),titleVisibility:.visible,presenting:remove) { book in
             Button("移出书架",role:.destructive) { library.remove(book) }
         }
+    }
+}
+
+private struct ShelfSettingsSheet:View {
+    @Binding var wall:Bool
+    @Binding var mode:AppAppearance
+    @Binding var order:Int
+    @Environment(\.dismiss) private var dismiss
+    private var appearance:Binding<AppAppearance> {
+        Binding(get:{ mode },set:{ choice in
+            UserDefaults.standard.removeObject(forKey:"reader.night")
+            mode=choice
+        })
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:0) {
+            HStack {
+                Text("书架设置").font(.system(size:21,weight:.bold))
+                Spacer()
+                Button { dismiss() } label: {
+                    Image(systemName:"xmark").font(.system(size:14,weight:.semibold)).foregroundStyle(.secondary)
+                        .frame(width:32,height:32).background(Color.primary.opacity(0.07),in:Circle())
+                }.buttonStyle(.plain).accessibilityLabel("关闭")
+            }.padding(.top,24).padding(.bottom,6)
+            Toggle(isOn:$wall) {
+                Label("图墙模式",systemImage:"square.grid.2x2").font(.system(size:15,weight:.medium))
+            }.tint(Color.accentInk).padding(.vertical,14)
+            Divider()
+            HStack {
+                Label("外观",systemImage:"circle.lefthalf.filled").font(.system(size:15,weight:.medium))
+                Spacer()
+                Picker("外观",selection:appearance) {
+                    ForEach(AppAppearance.allCases,id:\.self) { Text($0.title).tag($0) }
+                }.labelsHidden()
+            }.padding(.vertical,8)
+            Divider()
+            HStack {
+                Label("排序",systemImage:"arrow.up.arrow.down").font(.system(size:15,weight:.medium))
+                Spacer()
+                Picker("排序",selection:$order) {
+                    Text("最近阅读").tag(0); Text("书名").tag(1); Text("加入顺序").tag(2)
+                }.labelsHidden()
+            }.padding(.vertical,8)
+            Text("开启后书架以三列封面墙展示；关闭恢复列表。")
+                .font(.system(size:12)).foregroundStyle(.secondary).padding(.top,10)
+            Spacer(minLength:0)
+        }.padding(.horizontal,20).padding(.bottom,10)
     }
 }
 
