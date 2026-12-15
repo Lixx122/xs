@@ -1,0 +1,89 @@
+name: Build iOS IPA (unsigned)
+
+# 在 GitHub 的 macOS 云端机器上编译出未签名 IPA。
+# 触发方式：仓库 Actions 页面点「Build iOS IPA (unsigned)」→ Run workflow；
+# 或者向 main/master 分支 push 时自动编译。
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build unsigned .app
+        id: build
+        run: |
+          set -euo pipefail
+          # 兼容工程在仓库根目录或子目录两种情况
+          PROJECT="$(find . -maxdepth 3 -name 'Folio.xcodeproj' -print -quit)"
+          if [ -z "$PROJECT" ]; then
+            echo "找不到 Folio.xcodeproj" >&2
+            exit 1
+          fi
+          DIR="$(dirname "$PROJECT")"
+          echo "project=$PROJECT dir=$DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          cd "$DIR"
+          set -o pipefail
+          xcodebuild \
+            -project "$(basename "$PROJECT")" \
+            -target Folio \
+            -configuration Release \
+            -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            ONLY_ACTIVE_ARCH=NO \
+            SYMROOT="$PWD/build" \
+            clean build 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Package unsigned IPA
+        if: success()
+        run: |
+          set -euo pipefail
+          DIR="${{ steps.build.outputs.dir }}"
+          APP="$DIR/build/Release-iphoneos/Folio.app"
+          if [ ! -d "$APP" ]; then
+            APP="$(find "$DIR/build" -maxdepth 3 -name 'Folio.app' -type d -print -quit)"
+          fi
+          if [ -z "${APP:-}" ] || [ ! -d "$APP" ]; then
+            echo "未找到编译产物 Folio.app" >&2
+            find "$DIR/build" -maxdepth 3 -print || true
+            exit 1
+          fi
+          echo "app=$APP"
+          rm -rf dist
+          mkdir -p dist/Payload
+          cp -R "$APP" dist/Payload/Folio.app
+          (cd dist && zip -qry "$GITHUB_WORKSPACE/Jianshan-1.0-unsigned.ipa" Payload)
+          ls -lh "$GITHUB_WORKSPACE/Jianshan-1.0-unsigned.ipa"
+
+      - name: Upload IPA
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Jianshan-1.0-unsigned-ipa
+          path: Jianshan-1.0-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore

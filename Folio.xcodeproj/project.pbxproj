@@ -1,0 +1,317 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+
+	};
+	objectVersion = 56;
+	objects = {
+		ACBDC0DE0000000000000001 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Awards.swift"; sourceTree = "<group>"; };
+		ACBDC0DE0000000000000002 = { isa = PBXBuildFile; fileRef = ACBDC0DE0000000000000001; };
+		FFFFFFFFFFFFFFFFFFFFFFF1 = {
+			isa = "PBXFileReference";
+			lastKnownFileType = "sourcecode.swift";
+			path = "FolioApp.swift";
+			sourceTree = "<group>";
+		};
+		FFFFFFFFFFFFFFFFFFFFFFF2 = {
+			isa = "PBXBuildFile";
+			fileRef = FFFFFFFFFFFFFFFFFFFFFFF1;
+		};
+		FFFFFFFFFFFFFFFFFFFFFFF3 = {
+			isa = "PBXFileReference";
+			lastKnownFileType = "sourcecode.swift";
+			path = "Home.swift";
+			sourceTree = "<group>";
+		};
+		FFFFFFFFFFFFFFFFFFFFFFF4 = {
+			isa = "PBXBuildFile";
+			fileRef = FFFFFFFFFFFFFFFFFFFFFFF3;
+		};
+		FFFFFFFFFFFFFFFFFFFFFFF5 = {
+			isa = "PBXFileReference";
+			lastKnownFileType = "sourcecode.swift";
+			path = "Library.swift";
+			sourceTree = "<group>";
+		};
+		FFFFFFFFFFFFFFFFFFFFFFF6 = {
+			isa = "PBXBuildFile";
+			fileRef = FFFFFFFFFFFFFFFFFFFFFFF5;
+		};
+		FFFFFFFFFFFFFFFFFFFFFFF7 = {
+			isa = "PBXFileReference";
+			lastKnownFileType = "sourcecode.swift";
+			path = "Reader.swift";
+			sourceTree = "<group>";
+		};
+		FFFFFFFFFFFFFFFFFFFFFFF8 = {
+			isa = "PBXBuildFile";
+			fileRef = FFFFFFFFFFFFFFFFFFFFFFF7;
+		};
+		FFFFFFFFFFFFFFFFFFFFFFF9 = {
+			isa = "PBXFileReference";
+			lastKnownFileType = "sourcecode.swift";
+			path = "Shelf.swift";
+			sourceTree = "<group>";
+		};
+		FFFFFFFFFFFFFFFFFFFFFFFA = {
+			isa = "PBXBuildFile";
+			fileRef = FFFFFFFFFFFFFFFFFFFFFFF9;
+		};
+		FFFFFFFFFFFFFFFFFFFFFFFB = {
+			isa = "PBXFileReference";
+			lastKnownFileType = "sourcecode.swift";
+			path = "LocalFile.swift";
+			sourceTree = "<group>";
+		};
+		FFFFFFFFFFFFFFFFFFFFFFFC = {
+			isa = "PBXBuildFile";
+			fileRef = FFFFFFFFFFFFFFFFFFFFFFFB;
+		};
+		FFFFFFFFFFFFFFFFFFFFFFFD = {
+			isa = "PBXFileReference";
+			lastKnownFileType = "sourcecode.swift";
+			path = "Typesetter.swift";
+			sourceTree = "<group>";
+		};
+		FFFFFFFFFFFFFFFFFFFFFFFE = {
+			isa = "PBXBuildFile";
+			fileRef = FFFFFFFFFFFFFFFFFFFFFFFD;
+		};
+		FFFFFFFFFFFFFFFFFFFFFF13 = {
+			isa = "PBXFileReference";
+			lastKnownFileType = sourcecode.javascript;
+			path = "Android/assets/books.js";
+			sourceTree = SOURCE_ROOT;
+		};
+		FFFFFFFFFFFFFFFFFFFFFF14 = {
+			isa = "PBXBuildFile";
+			fileRef = FFFFFFFFFFFFFFFFFFFFFF13;
+		};
+		FFFFFFFFFFFFFFFFFFFFFF15 = {
+			isa = "PBXFileReference";
+			lastKnownFileType = "folder.assetcatalog";
+			path = "Assets.xcassets";
+			sourceTree = "<group>";
+		};
+		FFFFFFFFFFFFFFFFFFFFFF16 = {
+			isa = "PBXBuildFile";
+			fileRef = FFFFFFFFFFFFFFFFFFFFFF15;
+		};
+		FFFFFFFFFFFFFFFFFFFFFF29 = {
+			isa = "PBXFileReference";
+			lastKnownFileType = "image.png";
+			path = "Art/print1.png";
+			sourceTree = "<group>";
+		};
+		FFFFFFFFFFFFFFFFFFFFFF2A = {
+			isa = "PBXBuildFile";
+			fileRef = FFFFFFFFFFFFFFFFFFFFFF29;
+		};
+		FFFFFFFFFFFFFFFFFFFFFF2B = {
+			isa = "PBXFileReference";
+			lastKnownFileType = "image.png";
+			path = "Art/print2.png";
+			sourceTree = "<group>";
+		};
+		FFFFFFFFFFFFFFFFFFFFFF2C = {
+			isa = "PBXBuildFile";
+			fileRef = FFFFFFFFFFFFFFFFFFFFFF2B;
+		};
+		FFFFFFFFFFFFFFFFFFFFFF2D = {
+			isa = "PBXFileReference";
+			lastKnownFileType = "image.png";
+			path = "Art/print3.png";
+			sourceTree = "<group>";
+		};
+		FFFFFFFFFFFFFFFFFFFFFF2E = {
+			isa = "PBXBuildFile";
+			fileRef = FFFFFFFFFFFFFFFFFFFFFF2D;
+		};
+		FFFFFFFFFFFFFFFFFFFFFF2F = {
+			isa = "PBXFileReference";
+			lastKnownFileType = "image.png";
+			path = "Art/print4.png";
+			sourceTree = "<group>";
+		};
+		FFFFFFFFFFFFFFFFFFFFFF30 = {
+			isa = "PBXBuildFile";
+			fileRef = FFFFFFFFFFFFFFFFFFFFFF2F;
+		};
+		FFFFFFFFFFFFFFFFFFFFFF31 = {
+			isa = "PBXFileReference";
+			lastKnownFileType = "image.png";
+			path = "Art/print5.png";
+			sourceTree = "<group>";
+		};
+		FFFFFFFFFFFFFFFFFFFFFF32 = {
+			isa = "PBXBuildFile";
+			fileRef = FFFFFFFFFFFFFFFFFFFFFF31;
+		};
+		FFFFFFFFFFFFFFFFFFFFFF33 = {
+			isa = "PBXFileReference";
+			lastKnownFileType = "image.png";
+			path = "Art/print6.png";
+			sourceTree = "<group>";
+		};
+		FFFFFFFFFFFFFFFFFFFFFF34 = {
+			isa = "PBXBuildFile";
+			fileRef = FFFFFFFFFFFFFFFFFFFFFF33;
+		};
+		FFFFFFFFFFFFFFFFFFFFFF38 = {
+			isa = "PBXFileReference";
+			explicitFileType = "wrapper.application";
+			path = "Folio.app";
+			sourceTree = "BUILT_PRODUCTS_DIR";
+		};
+		FFFFFFFFFFFFFFFFFFFFFF39 = {
+			isa = "PBXGroup";
+			children = (FFFFFFFFFFFFFFFFFFFFFF38);
+			name = "Products";
+			sourceTree = "<group>";
+		};
+		FFFFFFFFFFFFFFFFFFFFFF3A = {
+			isa = "PBXGroup";
+			path = "Reader";
+			children = (ACBDC0DE0000000000000001, FFFFFFFFFFFFFFFFFFFFFFF1, FFFFFFFFFFFFFFFFFFFFFFF3, FFFFFFFFFFFFFFFFFFFFFFF5, FFFFFFFFFFFFFFFFFFFFFFF7, FFFFFFFFFFFFFFFFFFFFFFF9, FFFFFFFFFFFFFFFFFFFFFFFB, FFFFFFFFFFFFFFFFFFFFFFFD, FFFFFFFFFFFFFFFFFFFFFF13, FFFFFFFFFFFFFFFFFFFFFF15, FFFFFFFFFFFFFFFFFFFFFF29, FFFFFFFFFFFFFFFFFFFFFF2B, FFFFFFFFFFFFFFFFFFFFFF2D, FFFFFFFFFFFFFFFFFFFFFF2F, FFFFFFFFFFFFFFFFFFFFFF31, FFFFFFFFFFFFFFFFFFFFFF33);
+			sourceTree = "<group>";
+		};
+		FFFFFFFFFFFFFFFFFFFFFF3B = {
+			isa = "PBXGroup";
+			children = (FFFFFFFFFFFFFFFFFFFFFF3A, FFFFFFFFFFFFFFFFFFFFFF39);
+			sourceTree = "<group>";
+		};
+		FFFFFFFFFFFFFFFFFFFFFF3C = {
+			isa = "PBXSourcesBuildPhase";
+			buildActionMask = 2147483647;
+			files = (ACBDC0DE0000000000000002, FFFFFFFFFFFFFFFFFFFFFFF2, FFFFFFFFFFFFFFFFFFFFFFF4, FFFFFFFFFFFFFFFFFFFFFFF6, FFFFFFFFFFFFFFFFFFFFFFF8, FFFFFFFFFFFFFFFFFFFFFFFA, FFFFFFFFFFFFFFFFFFFFFFFC, FFFFFFFFFFFFFFFFFFFFFFFE);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		FFFFFFFFFFFFFFFFFFFFFF3D = {
+			isa = "PBXFrameworksBuildPhase";
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		FFFFFFFFFFFFFFFFFFFFFF3E = {
+			isa = "PBXResourcesBuildPhase";
+			buildActionMask = 2147483647;
+			files = (FFFFFFFFFFFFFFFFFFFFFF14, FFFFFFFFFFFFFFFFFFFFFF16, FFFFFFFFFFFFFFFFFFFFFF2A, FFFFFFFFFFFFFFFFFFFFFF2C, FFFFFFFFFFFFFFFFFFFFFF2E, FFFFFFFFFFFFFFFFFFFFFF30, FFFFFFFFFFFFFFFFFFFFFF32, FFFFFFFFFFFFFFFFFFFFFF34);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		FFFFFFFFFFFFFFFFFFFFFF3F = {
+			isa = "XCBuildConfiguration";
+			name = "Debug";
+			buildSettings = {
+				PRODUCT_NAME = "Folio";
+				PRODUCT_BUNDLE_IDENTIFIER = "com.jianshan.folio.mod";
+				CODE_SIGN_STYLE = "Automatic";
+				GENERATE_INFOPLIST_FILE = "YES";
+				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = "YES";
+				INFOPLIST_KEY_UIFileSharingEnabled = "YES";
+				INFOPLIST_KEY_CFBundleDisplayName = "见山";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = "YES";
+				INFOPLIST_KEY_UILaunchScreen_Generation = "YES";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				TARGETED_DEVICE_FAMILY = "1";
+				CURRENT_PROJECT_VERSION = 30;
+				MARKETING_VERSION = "1.0";
+				SWIFT_VERSION = "5.0";
+				ASSETCATALOG_COMPILER_APPICON_NAME = "AppIcon";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				ENABLE_PREVIEWS = "YES";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+		};
+		FFFFFFFFFFFFFFFFFFFFFF40 = {
+			isa = "XCBuildConfiguration";
+			name = "Release";
+			buildSettings = {
+				PRODUCT_NAME = "Folio";
+				PRODUCT_BUNDLE_IDENTIFIER = "com.jianshan.folio.mod";
+				CODE_SIGN_STYLE = "Automatic";
+				GENERATE_INFOPLIST_FILE = "YES";
+				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = "YES";
+				INFOPLIST_KEY_UIFileSharingEnabled = "YES";
+				INFOPLIST_KEY_CFBundleDisplayName = "见山";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = "YES";
+				INFOPLIST_KEY_UILaunchScreen_Generation = "YES";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				TARGETED_DEVICE_FAMILY = "1";
+				CURRENT_PROJECT_VERSION = 30;
+				MARKETING_VERSION = "1.0";
+				SWIFT_VERSION = "5.0";
+				ASSETCATALOG_COMPILER_APPICON_NAME = "AppIcon";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				ENABLE_PREVIEWS = "YES";
+				SWIFT_COMPILATION_MODE = "wholemodule";
+			};
+		};
+		FFFFFFFFFFFFFFFFFFFFFF41 = {
+			isa = "XCConfigurationList";
+			buildConfigurations = (FFFFFFFFFFFFFFFFFFFFFF3F, FFFFFFFFFFFFFFFFFFFFFF40);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = "Release";
+		};
+		FFFFFFFFFFFFFFFFFFFFFF42 = {
+			isa = "PBXNativeTarget";
+			name = "Folio";
+			productName = "Folio";
+			productReference = FFFFFFFFFFFFFFFFFFFFFF38;
+			productType = "com.apple.product-type.application";
+			buildPhases = (FFFFFFFFFFFFFFFFFFFFFF3C, FFFFFFFFFFFFFFFFFFFFFF3D, FFFFFFFFFFFFFFFFFFFFFF3E);
+			buildRules = ();
+			dependencies = ();
+			packageProductDependencies = ();
+			buildConfigurationList = FFFFFFFFFFFFFFFFFFFFFF41;
+		};
+		FFFFFFFFFFFFFFFFFFFFFF43 = {
+			isa = "XCBuildConfiguration";
+			name = "Debug";
+			buildSettings = {
+				SDKROOT = "iphoneos";
+				IPHONEOS_DEPLOYMENT_TARGET = "17.0";
+				CLANG_ENABLE_MODULES = "YES";
+				ENABLE_USER_SCRIPT_SANDBOXING = "YES";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+		};
+		FFFFFFFFFFFFFFFFFFFFFF44 = {
+			isa = "XCBuildConfiguration";
+			name = "Release";
+			buildSettings = {
+				SDKROOT = "iphoneos";
+				IPHONEOS_DEPLOYMENT_TARGET = "17.0";
+				CLANG_ENABLE_MODULES = "YES";
+				ENABLE_USER_SCRIPT_SANDBOXING = "YES";
+				SWIFT_COMPILATION_MODE = "wholemodule";
+			};
+		};
+		FFFFFFFFFFFFFFFFFFFFFF45 = {
+			isa = "XCConfigurationList";
+			buildConfigurations = (FFFFFFFFFFFFFFFFFFFFFF43, FFFFFFFFFFFFFFFFFFFFFF44);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = "Release";
+		};
+		FFFFFFFFFFFFFFFFFFFFFF46 = {
+			isa = "PBXProject";
+			attributes = {
+				BuildIndependentTargetsInParallel = "YES";
+				LastUpgradeCheck = "1600";
+			};
+			buildConfigurationList = FFFFFFFFFFFFFFFFFFFFFF45;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = "zh-Hans";
+			knownRegions = ("zh-Hans", "en", "Base");
+			mainGroup = FFFFFFFFFFFFFFFFFFFFFF3B;
+			packageReferences = ();
+			productRefGroup = FFFFFFFFFFFFFFFFFFFFFF39;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (FFFFFFFFFFFFFFFFFFFFFF42);
+		};
+	};
+	rootObject = FFFFFFFFFFFFFFFFFFFFFF46;
+}

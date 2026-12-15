@@ -1,0 +1,1254 @@
+import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
+
+struct ReadingSession:View {
+    @Environment(Library.self) private var library
+    let initial:Book
+    var night:Bool?=nil
+    var body:some View {
+        let active=library.current ?? initial
+        Reader(book:active,night:night).id(active.dataID)
+    }
+}
+
+private struct CrossTurn: Equatable {
+    let to:Int
+    let toPage:Int
+    let direction:Int
+}
+struct Reader:View {
+    @Environment(Library.self) private var library
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let book: Book
+    @State private var chapters:[Chapter] = []
+    @State private var marks:[PageMark]
+    @State private var index:Int
+    @State private var anchor:Int
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var leaves=[Int:PreparedLeaf]()
+    @State private var failed=Set<Int>()
+    @State private var layoutKey:PageLayout?
+    @State private var request=0
+    @State private var page=0
+    private var pages:Typesetter? {leaves[index]?.layout}
+    private var fixedImage:CGImage? {leaves[index]?.image}
+    private var fixed:Bool {book.fixed == true}
+    private var ready:Bool {leaves[index] != nil}
+    #if os(iOS)
+    @State private var scrollHandle=ScrollHandle()
+    private var rolling:Bool {turnStyle == .vertical}
+    private var curling:Bool {turnStyle == .curl && !reduceMotion}
+    #else
+    private var rolling:Bool {false}
+    private var curling:Bool {false}
+    #endif
+    @Namespace private var glass
+    @State private var lift:CGFloat = 0
+    @State private var retry = 0
+    @State private var error:String?
+    @State private var controls = false
+    @State private var panel:Panel?
+    @State private var drag:CGFloat = 0
+    // 左右覆盖翻页进行中：阻止重复触发翻页
+    @State private var coverBusy = false
+    // 跨章整页覆盖：旧章当前页原地不动 + 新章首页(或上一章末页)整页盖入
+    @State private var cross:CrossTurn?
+    @State private var crossOffset:CGFloat = 0
+    @State private var paperSize:CGSize = .zero
+    @State private var style:Typography
+    @State private var wallpaper = PageWallpaper()
+    @State private var previousPaper = Paper.white
+    @State private var hint = ""
+    @AppStorage("reader.pinNavigation") private var pinned=false
+    @AppStorage("reader.hideStatus") private var hideStatus=false
+    @AppStorage("reader.hideFolio") private var hideFolio=false
+    @AppStorage("reader.volume") private var volume=false
+    @AppStorage("reader.bothNext") private var bothNext=false
+    @AppStorage("reader.turnStyle") private var turnStyle=TurnStyle.smooth
+    // 平滑翻页整页过渡时长（毫秒），默认 300（对齐起点视频的整页匀速平移）；在「翻页」设置中调节。
+    @AppStorage("reader.slideMs") private var slideMs=300.0
+    private var turnDuration:Double { min(2,max(0.12,slideMs/1000)) }
+    @AppStorage("readHint") private var hasRead = false
+    private enum Panel:String,Identifiable {
+        case toc, settings, details
+        var id:String { rawValue }
+    }
+    init(book:Book,showingMenu:Bool=false,night:Bool?=nil) {
+        // 旧存档里默认的 440ms/200ms 一次性迁移为 300ms（对齐起点视频的整页平移节奏）
+        if !UserDefaults.standard.bool(forKey:"reader.qdSlide200") {
+            UserDefaults.standard.set(true,forKey:"reader.qdSlide200")
+            if UserDefaults.standard.object(forKey:"reader.slideMs")==nil || UserDefaults.standard.double(forKey:"reader.slideMs")==440 {
+                UserDefaults.standard.set(200.0,forKey:"reader.slideMs")
+            }
+        }
+        if !UserDefaults.standard.bool(forKey:"reader.qdSlide300") {
+            UserDefaults.standard.set(true,forKey:"reader.qdSlide300")
+            if UserDefaults.standard.double(forKey:"reader.slideMs")==200 {
+                UserDefaults.standard.set(300.0,forKey:"reader.slideMs")
+            }
+        }
+        _controls = State(initialValue:showingMenu)
+        _marks=State(initialValue:book.marks ?? [])
+        self.book = book
+        _index = State(initialValue:book.chapter)
+        _anchor = State(initialValue:book.offset)
+        var saved=Typography.load()
+        let last=Paper(rawValue:UserDefaults.standard.integer(forKey:"reader.dayPaper")) ?? .white
+        let day=saved.paper == .night ? last:saved.paper
+        _previousPaper=State(initialValue:day)
+        // An explicit reader choice survives dismissal, relaunch and book changes.
+        if let dark = UserDefaults.standard.object(forKey:"reader.night") as? Bool ?? night {
+            saved.paper=dark ? .night:day
+        }
+        _style = State(initialValue:saved)
+    }
+    private var title:String { chapters.indices.contains(index) ? chapters[index].title : book.title }
+    private var readPercent:Int {
+        let n = pages?.ranges.count ?? 1
+        let frac = (Double(index) + Double(page+1)/Double(max(1,n))) / Double(max(1,chapters.count))
+        return Int((min(1,max(0,frac))*100).rounded())
+    }
+    var body:some View {
+        ZStack {
+            ReadingBackground(paper:style.paper,wallpaper:wallpaper).ignoresSafeArea()
+                .task { await wallpaper.restore() }
+            // 仿真翻页时 paperView 仍保持挂载（负责排版与相邻章预取任务），仅隐藏，由整页卷页层覆盖显示
+            paperView.opacity(curling && ready ? 0:1).allowsHitTesting(!(curling && ready))
+            #if os(iOS)
+            if curling && ready {
+                // 仿真翻页：整页(纸张底色+页眉+正文+页码条)一起卷
+                TurningPaper(leaves:leaves,position:.init(chapter:index,page:page),completed:{ destination in
+                    guard leaves[destination.chapter] != nil else{return}
+                    index=destination.chapter;page=destination.page
+                    anchor=pages?.ranges[page].location ?? 0
+                    hasRead=true;record()
+                },tap:{ x in
+                    hasRead=true
+                    if (0.3...0.7).contains(x) {toggle()}else{turn(bothNext || x>0.5 ? 1:-1)}
+                },up:{controls=true},page:{ pos in AnyView(curlSheet(pos)) })
+                .ignoresSafeArea()
+            }
+            #endif
+            // Never mount the full-page gesture surface behind interactive controls.
+            if ready && !rolling && !curling && !controls && panel == nil && error == nil {
+                touchView.transition(.identity)
+            }
+            if !hasRead && !controls && ready {
+                note(turnStyle == .vertical ? "上下连续滚动，轻点中间打开菜单":"左右滑动翻页，上滑打开菜单")
+                    .task { try? await Task.sleep(for:.seconds(3)); if !Task.isCancelled { hasRead = true } }
+            }
+            if !hint.isEmpty {
+                note(hint).id(hint).task { try? await Task.sleep(for:.seconds(1.3)); if !Task.isCancelled { hint = "" } }
+            }
+            if pinned && !controls && ready && lift==0 {
+                VStack { navigation;Spacer() }.zIndex(1)
+            }
+            menuLayer.zIndex(2)
+        }.foregroundStyle(style.paper.ink).buttonStyle(.plain).tint(.accentInk)
+        #if os(iOS)
+        .statusBarHidden(hideStatus)
+        // 进入阅读界面时隐藏底部 Home 手势指示条（离开阅读页自动恢复）
+        .persistentSystemOverlays(.hidden)
+        .modifier(VolumePaging(enabled:volume && scenePhase == .active && !controls && panel==nil && ready && error==nil,turn:turn))
+        #endif
+        .modifier(ReadingMeter(book:book,visible:ready && !controls && panel == nil && error == nil,event:index*100000+page))
+        .preferredColorScheme(style.paper == .night ? .dark:.light)
+        .onChange(of:scenePhase) { _,phase in if phase != .active { syncScroll();library.flushPosition() } }
+        .onDisappear { library.flushPosition() }
+        .onChange(of:style) { old,value in
+            if (old.paper == .night) != (value.paper == .night) {
+                UserDefaults.standard.set(value.paper == .night,forKey:"reader.night")
+            }
+            let day=value.paper == .night ? old.paper:value.paper
+            if day != .night { UserDefaults.standard.set(day.rawValue,forKey:"reader.dayPaper") }
+            value.save()
+        }
+        .accessibilityAction(named:"菜单") { toggle() }
+        .accessibilityAction(named:"下一页") { turn(1) }
+        .accessibilityAction(named:"上一页") { turn(-1) }
+        #if os(macOS)
+        .background {
+            HStack {
+                Button("上一页") { turn(-1) }.keyboardShortcut(.leftArrow,modifiers:[])
+                Button("下一页") { turn(1) }.keyboardShortcut(.rightArrow,modifiers:[])
+                Button("返回") { exitReader() }.keyboardShortcut(.cancelAction)
+            }.opacity(0)
+        }
+        #endif
+        .sheet(item:$panel) { panel in
+            switch panel {
+            case .details:
+                BookDetails(original:book)
+            case .settings:
+                ReadingOptions(wallpaper:wallpaper,style:$style)
+                    .presentationDetents([.height(528),.large]).presentationDragIndicator(.visible)
+                    #if os(macOS)
+                    .frame(width:375,height:540)
+                    #endif
+            case .toc:
+                ReaderContents(book:book,chapters:chapters,current:index,marks:marks,close:{ self.panel=nil },choose:{ n,offset in
+                    jump(n,offset:offset)
+                    self.panel=nil
+                    controls=false
+                },remove:removeMark)
+            }
+        }
+    }
+    private var paperView:some View {
+            VStack(spacing:0) {
+                // 顶部额外留出章节名条带，正文从条带下方开始，不会和章节名重叠
+                Color.clear.frame(height:CGFloat(pinned ? max(68.0,style.marginTop):style.marginTop+30))
+                GeometryReader { proxy in
+                    let key = PageLayout(size:proxy.size,style:style,index:index,version:retry,scroll:rolling)
+                    ZStack {
+                        if let error {
+                            VStack(spacing:14) {
+                                Text(error).multilineTextAlignment(.center)
+                                Button("重试") { retry += 1 }
+                                Button("退出阅读") { exitReader() }
+                            }
+                        } else if rolling && ready && layoutKey?.scroll==true {
+                            #if os(iOS)
+                            ContinuousPaper(leaves:leaves,chapter:index,anchor:anchor,request:request,handle:scrollHandle,
+                                moved:{ n,p,o in
+                                    guard leaves[n] != nil else{return}
+                                    index=n;page=p;anchor=o;record()
+                                },retry:{jump($0)},failed:failed,tapped:{ x in
+                                    hasRead=true
+                                    if (0.3...0.7).contains(x){toggle()}else{turn(bothNext || x>0.5 ? 1:-1)}
+                                })
+                            #endif
+                        } else if let fixedImage {
+                            Image(decorative:fixedImage,scale:1).resizable().scaledToFit()
+                        } else if let pages, pages.ranges.indices.contains(page) {
+                            sliding(pages,proxy.size)
+                            if let cross, let next=leaves[cross.to]?.layout, next.ranges.indices.contains(cross.toPage) {
+                                let sheet=style.paper.background.opacity(wallpaper.enabled ? 0:1)
+                                ZStack {
+                                    // 起点式整页平移：旧页与新章页并排首尾相接，一起横移
+                                    PrintedPage(layout:pages,page:page).equatable()
+                                        .frame(width:proxy.size.width,height:proxy.size.height)
+                                        .background(sheet)
+                                        .offset(x:crossOffset)
+                                    PrintedPage(layout:next,page:cross.toPage).equatable()
+                                        .frame(width:proxy.size.width,height:proxy.size.height)
+                                        .background(sheet)
+                                        .overlay(alignment:cross.direction>0 ? .leading:.trailing) {
+                                            seamShade(cross.direction>0)
+                                        }
+                                        .offset(x:CGFloat(cross.direction)*proxy.size.width+crossOffset)
+                                }.zIndex(5)
+                            }
+                        } else { ProgressView() }
+                    }.frame(width:proxy.size.width,height:proxy.size.height).clipped()
+                    .onAppear { paperSize=proxy.size }
+                    .onChange(of:proxy.size) { _,size in paperSize=size }
+                    .task(id:key) { await load(key) }
+                }
+                if !hideFolio {
+                    // 起点式页脚：左侧页码/总页数 + 全书百分比，右侧时间 + 电量
+                    HStack {
+                        if fixed { Text("\(index+1) / \(chapters.count) 页　\(readPercent)%") } else if let pages { Text("\(page+1) / \(pages.ranges.count) 页　\(readPercent)%") }
+                        Spacer()
+                        Text(Date(),style:.time)
+                        #if os(iOS)
+                        ReaderBattery()
+                        #endif
+                    }.font(.system(size:11).monospacedDigit()).foregroundStyle(style.paper.ink.opacity(0.48)).frame(height:CGFloat(style.marginBottom))
+                }
+            }.overlay(alignment:.topLeading) {
+                if !pinned && !controls && panel==nil && ready {
+                    HStack(spacing:5) {
+                        Text("《"+book.title+"》").lineLimit(1)
+                        Text("·")
+                        Text(title).lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength:0)
+                    }.font(.system(size:12)).foregroundStyle(style.paper.ink.opacity(0.48))
+                        .frame(maxWidth:.infinity,alignment:.leading)
+                        .frame(height:30).padding(.horizontal,6).allowsHitTesting(false)
+                }
+            }.padding(.horizontal,fixed ? 0:style.margin).frame(maxWidth:fixed ? .infinity:720)
+    }
+    private func sliding(_ layout:Typesetter,_ size:CGSize)->some View {
+        let vertical=turnStyle == .vertical
+        // 页与页首尾相接，整页翻动过程中不会露出缝隙。
+        let stride=vertical ? size.height+12 : size.width
+        // 起点式整页翻动：每页自带纸张底色，翻动时整页（纸张+文字）一起移动，而不是只有文字流动。
+        let sheet=style.paper.background.opacity(wallpaper.enabled ? 0:1)
+        return ForEach(max(0,page-1)..<min(page+2,layout.ranges.count),id:\.self) { number in
+            PrintedPage(layout:layout,page:number).equatable()
+                .frame(width:size.width,height:size.height)
+                .background(sheet)
+                // 新页前缘的淡阴影（对齐起点）：下一页从右进入时在左缘，上一页从左进入时在右缘
+                .overlay(alignment:number > page ? .leading:.trailing) {
+                    if !vertical && number != page { seamShade(number > page) }
+                }
+                .offset(x:vertical ? 0:pageOffset(number,stride),
+                        y:vertical ? pageOffset(number,stride):0)
+                .accessibilityHidden(number != page)
+        }
+    }
+    // 起点式整页平移：每页按 (number-page)*整屏 并排，一起跟手位移；上下模式同样是整列平移
+    private func pageOffset(_ number:Int,_ stride:CGFloat)->CGFloat {
+        CGFloat(number-page)*stride+drag
+    }
+    // 新页前缘的淡阴影：紧贴接缝起、向新页内部约 14pt 淡出（起点视频实测约 3.5% 屏宽、中心约 14% 黑）
+    private func seamShade(_ enteringFromRight:Bool)->some View {
+        let dark=Color.black.opacity(style.paper == .night ? 0.42:0.14)
+        return LinearGradient(colors: enteringFromRight ? [dark,Color.black.opacity(0)]:[Color.black.opacity(0),dark],
+                              startPoint:.leading,endPoint:.trailing)
+            .frame(width:14)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+    @ViewBuilder private var touchView:some View {
+            if error == nil {
+                GeometryReader { g in
+                    Color.clear.contentShape(Rectangle())
+                        .onTapGesture { p in
+                            hasRead = true
+                            if (0.30...0.70).contains(p.x/max(1,g.size.width)) { toggle() }
+                            else { turn(bothNext || p.x > g.size.width/2 ? 1:-1) }
+                        }
+                        .gesture(DragGesture(minimumDistance:16).onChanged { v in
+                            if coverBusy { return }
+                            let d = v.translation
+                            let vertical=turnStyle == .vertical
+                            if (abs(d.height)>abs(d.width)) == vertical {
+                                let distance=vertical ? d.height:d.width
+                                let blocked=(page==0 && distance>0) || (page+1==pages?.ranges.count && distance<0)
+                                if !reduceMotion && (turnStyle == .smooth || vertical) {
+                                    drag=distance*(blocked ? 0.17:1)
+                                }
+                                lift=0
+                            } else if !vertical { lift=min(1,max(0,-d.height/110)) }
+                        }.onEnded { v in
+                            let d=v.predictedEndTranslation
+                            hasRead=true
+                            if turnStyle == .vertical {
+                                if abs(d.height)>abs(d.width) && abs(d.height)>58 { turn(d.height<0 ? 1:-1) }
+                            } else if abs(d.height)>abs(d.width) {
+                                if d.height < -65 { withAnimation(.snappy) { controls=true } }
+                                else if d.height > 90 && v.startLocation.y < g.size.height*0.32 { exitReader() }
+                            } else if abs(d.width)>65 {
+                                let delta=d.width<0 ? 1:-1
+                                // 平滑平移：松手后把已拖出的位移继续匀速推到整屏（整页翻完），到位再切页
+                                if coverSwipe(delta) { lift=0; return }
+                                turn(delta)
+                            }
+                            withAnimation(reduceMotion || turnStyle == .instant ? nil:.linear(duration:min(0.9,turnDuration))) { drag=0;lift=0 }
+                        })
+                        .accessibilityHidden(true)
+                }
+            }
+    }
+    private var navigation:some View {
+        HStack {
+            Button(action:exitReader) {
+                Image(systemName:"chevron.left").frame(width:48,height:48).crystal(Circle(),press:true)
+                    .frame(width:54,height:54).contentShape(Rectangle())
+            }.accessibilityLabel("退出阅读").accessibilityIdentifier("reader.exit")
+            Spacer(minLength:4)
+            Button { record();panel = .details } label:{
+                HStack(spacing:7) {
+                    Text(book.title).font(.system(size:15,weight:.medium)).lineLimit(1)
+                    Image(systemName:"chevron.down").font(.caption2.bold()).opacity(0.65)
+                }.padding(.horizontal,16).frame(height:44).crystal(Capsule(),press:true).contentShape(Capsule())
+            }.accessibilityLabel(book.title+"，书籍详情").accessibilityIdentifier("reader.details")
+            Spacer(minLength:4)
+            bookmarkButton
+        }.font(.system(size:19)).foregroundStyle(style.paper.ink).padding(.horizontal,18).padding(.top,6).glassGroup()
+    }
+    @ViewBuilder private var menuLayer:some View {
+            if controls || !ready || lift>0 {
+                VStack(spacing:0) {
+                    navigation
+                    // Only the space strictly between the bars may dismiss the menu.
+                    if controls && ready && error == nil {
+                        Color.clear.contentShape(Rectangle())
+                            .onTapGesture { toggle() }
+                            .gesture(DragGesture(minimumDistance:24).onEnded { value in
+                                let delta=value.translation
+                                guard abs(delta.height)>abs(delta.width) else { return }
+                                if delta.height < -45 { controls=false;panel = .settings }
+                                else if delta.height > 45 { toggle() }
+                            }).accessibilityHidden(true)
+                    } else { Spacer() }
+                    if !chapters.isEmpty { toolbar }
+                }.opacity(controls || !ready ? 1:Double(lift))
+                    .offset(y:controls || !ready ? 0:60*(1-lift))
+                    .allowsHitTesting(panel == nil && (controls || !ready))
+                    .transition(.opacity)
+            }
+    }
+    func note(_ text:String)->some View {
+        VStack { Spacer(); Text(text).font(.system(size:13)).foregroundStyle(.white).padding(12).background(.black.opacity(0.76),in:Capsule()).padding(.bottom,55) }.allowsHitTesting(false)
+    }
+    private var toolbar:some View {
+        VStack(spacing:12) {
+            VStack(spacing:8) {
+            Text(title).lineLimit(1).font(.subheadline).foregroundStyle(.secondary)
+            HStack(spacing:14) {
+                Button(fixed ? "上一页":"上一章") { jump(index-1) }.disabled(index==0)
+                if fixed {
+                    Slider(value:Binding(get:{ Double(index) },set:{ jump(Int($0)) }),in:0...Double(max(1,chapters.count-1)),step:1)
+                        .disabled(chapters.count<2).accessibilityLabel("页码")
+                } else {
+                Slider(value:Binding(get:{ Double(page) },set:{ setPage(Int($0)) }),in:0...Double(max(1,(pages?.ranges.count ?? 1)-1)),step:1)
+                    .disabled((pages?.ranges.count ?? 1)<2).accessibilityLabel("本章页码")
+                }
+                Button(fixed ? "下一页":"下一章") { jump(index+1) }.disabled(index+1>=chapters.count)
+            }.font(.system(size:14))
+            }.padding(.horizontal,18).padding(.vertical,14).crystal(RoundedRectangle(cornerRadius:26)).lens("position",in:glass)
+            HStack(spacing:0) {
+                tool("目录","list.bullet") { panel = .toc }.accessibilityIdentifier("reader.toc")
+                tool("设置","slider.horizontal.3") { controls = false; panel = .settings }
+                tool(style.paper == .night ? "日间":"夜间",style.paper == .night ? "sun.max":"moon") { night() }
+            }.crystal(Capsule()).lens("actions",in:glass)
+        }.glassGroup().padding(.horizontal,18).padding(.bottom,10)
+        .simultaneousGesture(DragGesture(minimumDistance:25).onEnded { g in
+            if abs(g.translation.height)>abs(g.translation.width) {
+                if g.translation.height < -44 { controls=false;panel = .settings }
+                if g.translation.height > 44 { controls=false }
+            }
+        })
+    }
+    func tool(_ title:String,_ symbol:String,_ action:@escaping ()->Void)->some View {
+        Button(action:action) {
+            VStack(spacing:6) { Image(systemName:symbol).font(.system(size:21)).frame(height:25);Text(title).font(.caption) }
+                .frame(maxWidth:.infinity,minHeight:68).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+    private var pageMark:PageMark? {
+        if fixed { return marks.first { $0.chapter==index } }
+        guard let pages,pages.ranges.indices.contains(page) else { return nil }
+        return marks.first { mark in
+            mark.position(in:chapters,book:book)==index && pages.page(for:mark.offset)==page
+        }
+    }
+    private var bookmarkButton:some View {
+        let saved=pageMark != nil
+        return Button(action:toggleMark) {
+            ZStack {
+                if saved {
+                    Image(systemName:"bookmark.fill").foregroundStyle(ribbonColor)
+                        .transition(reduceMotion ? .opacity:.offset(y:-20).combined(with:.opacity).combined(with:.scale(scale:0.72)))
+                } else {
+                    Image(systemName:"bookmark").transition(.opacity)
+                }
+            }.foregroundStyle(style.paper.ink).frame(width:48,height:48).crystal(Circle())
+                .frame(width:54,height:54).contentShape(Rectangle())
+        }.accessibilityLabel(saved ? "移除此页书签":"添加书签")
+            .accessibilityIdentifier("reader.bookmark").disabled(!ready)
+            .sensoryFeedback(.selection,trigger:saved)
+    }
+    private func persistMarks() {
+        if let i=library.state.books.firstIndex(where:{$0.id==book.id}) {
+            library.state.books[i].marks=marks
+        } else if library.current?.dataID==book.dataID { library.current?.marks=marks }
+    }
+    private func removeMark(_ mark:PageMark) {
+        withAnimation(.easeOut(duration:0.18)) { marks.removeAll{$0.id==mark.id} }
+        persistMarks()
+    }
+    private func toggleMark() {
+        syncScroll()
+        if let mark=pageMark { removeMark(mark);return }
+        if fixed {
+            marks.insert(PageMark(chapter:index,title:title,offset:0,page:index+1,quote:title,edition:book.dataID),at:0)
+            persistMarks();return
+        }
+        guard let pages,pages.ranges.indices.contains(page) else { return }
+        let r=pages.ranges[page]
+        let start=min(pages.content.length,max(pages.start,rolling ? anchor:r.location))
+        let length=max(0,r.location+r.length-start)
+        let quote=(pages.content.string as NSString).substring(with:NSRange(location:start,length:length)).clean
+        let mark=PageMark(chapter:index,title:title,offset:rolling ? anchor:r.location,page:page+1,quote:String(quote.prefix(88)),edition:book.dataID)
+        withAnimation(reduceMotion ? .easeOut(duration:0.15):.spring(response:0.38,dampingFraction:0.61)) {
+            marks.insert(mark,at:0)
+        }
+        persistMarks()
+    }
+    func exitReader() {
+        guard library.current?.id==book.id else { return }
+        syncScroll();record();library.flushPosition()
+        library.current=nil
+    }
+    func night() {
+        if style.paper == .night { style.paper = previousPaper }
+        else { previousPaper = style.paper; style.paper = .night }
+    }
+    func toggle() { syncScroll();withAnimation(.easeOut(duration:0.16)) { controls.toggle() } }
+    func jump(_ dest:Int,last:Bool = false,offset:Int=0) {
+        guard chapters.indices.contains(dest) else { return }
+        cross=nil;crossOffset=0;drag=0;coverBusy=false
+        anchor=last ? Int.max:offset
+        index=dest;error=nil;request+=1
+        page=pages?.page(for:anchor) ?? 0
+        if let pages,anchor>=pages.content.length {anchor=pages.ranges[page].location}
+        if ready {record()}else{failed.remove(dest);retry+=1}
+    }
+    private func syncScroll(){
+        #if os(iOS)
+        if rolling {scrollHandle.view?.commit()}
+        #endif
+    }
+    // 整页平移：把 drag 线性推到整屏位移（旧页滑出、新页接上），到位后无动画切页并复位。
+    // 返回 true 表示已接管本次翻页；不满足条件（上下模式/瞬时/削弱动效/本章无相邻页）返回 false。
+    private func coverSwipe(_ delta:Int)->Bool {
+        guard turnStyle == .smooth, !reduceMotion, !coverBusy, paperSize.width>0,
+              let pages, pages.ranges.indices.contains(page+delta) else { return false }
+        let w=paperSize.width
+        let target=page+delta
+        let to = -CGFloat(delta)*w
+        let remain=max(0.02,min(1,abs(to-drag)/max(1,w)))
+        let ms=max(0.08,turnDuration*Double(remain))
+        coverBusy=true
+        withAnimation(.linear(duration:ms)) { drag=to }
+        DispatchQueue.main.asyncAfter(deadline:.now()+ms+0.012) {
+            coverBusy=false
+            drag=0
+            if page == target-delta { setPage(target) }
+        }
+        return true
+    }
+    func turn(_ delta:Int) {
+        if cross != nil || coverBusy { return }
+        #if os(iOS)
+        if rolling {scrollHandle.view?.advance(delta,animated:!reduceMotion);return}
+        #endif
+        if fixed { jump(index+delta);return }
+        guard let pages else { return }
+        let vertical=turnStyle == .vertical
+        if pages.ranges.indices.contains(page+delta) {
+            // 平滑翻页：起点式整页平移（旧页与新页一起横移）；上下模式/瞬时/卷页保持原样
+            if coverSwipe(delta) { return }
+            withAnimation(reduceMotion || turnStyle == .instant || turnStyle == .curl ? nil:.linear(duration:turnDuration)) { drag=0;setPage(page+delta) }
+        } else if chapters.indices.contains(index+delta) {
+            let target=index+delta
+            // 跨章：平滑模式下用整页平移衔接（旧页滑出、新章首页/上一章末页接上），不再瞬间切页。
+            if turnStyle == .smooth && !reduceMotion && !vertical && paperSize.width>0,
+               let next=leaves[target]?.layout, !next.ranges.isEmpty {
+                let toPage=delta<0 ? next.ranges.count-1:0
+                let width=paperSize.width
+                drag=0
+                coverBusy=true
+                cross=CrossTurn(to:target,toPage:toPage,direction:delta)
+                crossOffset=0
+                DispatchQueue.main.async {
+                    withAnimation(.linear(duration:turnDuration)) {
+                        crossOffset = -CGFloat(delta)*width
+                    }
+                    DispatchQueue.main.asyncAfter(deadline:.now()+turnDuration+0.02) {
+                        coverBusy=false
+                        guard let done=cross, done.to==target else { return }
+                        cross=nil;crossOffset=0
+                        jump(target,last:delta<0)
+                    }
+                }
+            } else {
+                withAnimation(reduceMotion || turnStyle == .instant ? nil:.linear(duration:turnDuration)) { drag=0 }
+                jump(target,last:delta<0)
+            }
+        } else { drag=0; hint = delta>0 ? "全书完":"已是第一页" }
+    }
+    func setPage(_ dest:Int) {
+        guard let pages, pages.ranges.indices.contains(dest) else { return }
+        page = dest
+        anchor = pages.ranges[page].location
+        if rolling {request+=1}
+        record()
+    }
+    func record() {
+        let title = chapters.indices.contains(index) ? chapters[index].title : nil
+        if fixed, fixedImage != nil, !chapters.isEmpty {
+            library.record(book,chapter:index,offset:0,progress:Double(index+1)/Double(chapters.count),chapterTitle:title,chapterCount:chapters.count)
+            return
+        }
+        guard let pages, !chapters.isEmpty else { return }
+        let within = page+1 == pages.ranges.count ? 1:Double(page)/Double(pages.ranges.count)
+        library.record(book,chapter:index,offset:anchor,progress:(Double(index)+within)/Double(chapters.count),chapterTitle:title,chapterCount:chapters.count)
+    }
+    // The worker is the only owner until it hands the completed layout to the main actor.
+    private struct PreparedText: @unchecked Sendable { let value:Typesetter }
+    private func prepare(_ n:Int,_ key:PageLayout) async throws -> PreparedLeaf {
+        let target=book,item=chapters[n]
+        if fixed {
+            let rendering=Task.detached { try LocalFile.render(target,item,n) }
+            let image=try await rendering.value
+            try Task.checkCancellation()
+            return PreparedLeaf(layout:nil,image:image)
+        }
+        let text=try await Task.detached {try LocalFile.body(target,item)}.value
+        try Task.checkCancellation()
+        // Resolve the user font registry on the UI thread before creating immutable frames.
+        let faces=Typesetter.families(key.style.font)
+        let task=Task.detached(priority:n==key.index ? .userInitiated:.utility) {
+            PreparedText(value:Typesetter(title:item.title,body:text,bounds:key.size,style:key.style,faces:faces,scroll:key.scroll))
+        }
+        let layout=await withTaskCancellationHandler(operation:{await task.value.value},onCancel:{task.cancel()})
+        try Task.checkCancellation()
+        guard !layout.ranges.isEmpty else {throw Issue("无法排版这一章")}
+        return PreparedLeaf(layout:layout,image:nil)
+    }
+    private func load(_ key:PageLayout) async {
+        guard key.size.width>60,key.size.height>55 else {return}
+        let pos=key.index
+        error=nil
+        do {
+            if chapters.isEmpty {
+                let result=try await Disk.load(book)
+                try Task.checkCancellation()
+                chapters=result
+            }
+            guard chapters.indices.contains(pos) else {throw Issue("原章节已不存在，请选择目录")}
+            let rebuild=layoutKey?.size != key.size || layoutKey?.style != key.style || layoutKey?.scroll != key.scroll
+            if rebuild || leaves[pos]==nil {
+                if rebuild && ready {try await Task.sleep(for:.milliseconds(55))}
+                let value=try await prepare(pos,key)
+                try Task.checkCancellation()
+                guard index==pos else{return}
+                leaves.removeAll();failed=[]
+                leaves[pos]=value
+                request+=1
+                page=value.layout?.page(for:anchor) ?? 0
+                if let layout=value.layout,anchor>=layout.content.length {anchor=layout.ranges[page].location}
+                record()
+            }
+            layoutKey=key
+            let radius=key.scroll && !fixed ? 2:1
+            if leaves.keys.contains(where:{abs($0-pos)>radius}) {leaves=leaves.filter {abs($0.key-pos)<=radius}}
+            if !failed.isEmpty {failed=[]}
+            // Avoid starting unnecessary reads while scrubbing the directory.
+            if !key.scroll {try await Task.sleep(for:.milliseconds(80))}
+            for delta in 1...radius {
+                for n in [pos+delta,pos-delta] where chapters.indices.contains(n) && leaves[n]==nil {
+                    if delta>1 && leaves[(pos+n)/2]==nil {continue}
+                    try Task.checkCancellation()
+                    do {
+                        let value=try await prepare(n,key)
+                        try Task.checkCancellation()
+                        guard index==pos else{return}
+                        leaves[n]=value
+                    } catch {
+                        if key.scroll && !Task.isCancelled {failed.insert(n)}
+                    }
+                }
+            }
+        }catch{if !Task.isCancelled && index==pos {self.error=error.localizedDescription}}
+    }
+
+}
+
+extension Typography {
+    static func load()->Typography {
+        let migrated = UserDefaults.standard.bool(forKey:"reader.qidianLayout")
+        guard let data = UserDefaults.standard.data(forKey:"type"),
+              var result = try? JSONDecoder().decode(Self.self,from:data) else {
+            if !migrated { UserDefaults.standard.set(true,forKey:"reader.qidianLayout") }
+            return Self()
+        }
+        // Older settings derived paragraph spacing from the line spacing.
+        if result.paragraphGap==nil { result.paragraphGap=result.spacing+4 }
+        if result.fontSchema == nil {
+            result.font=max(0,result.font-1)
+            result.fontSchema=2
+        }
+        // 一次性的起点式紧凑排版迁移：只收紧字体相关参数，边距、字体、主题保持用户原有设置。
+        if !migrated {
+            result.size=18;result.spacing=5;result.paragraphGap=0;result.kern=0;result.weight=0
+            UserDefaults.standard.set(true,forKey:"reader.qidianLayout")
+            result.save()
+        }
+        return result
+    }
+    func save() { UserDefaults.standard.set(try? JSONEncoder().encode(self),forKey:"type") }
+}
+
+private let ribbonColor=Color(hex:0xd85548)
+
+#if os(iOS)
+private struct ReaderBattery:View {
+    @State private var level:Float = -1
+    @State private var wasMonitoring=false
+    private func refresh() { level=UIDevice.current.batteryLevel }
+    var body:some View {
+        HStack(spacing:4) {
+            if level >= 0 {
+                let percent=Int((level*100).rounded())
+                Image(systemName:"battery.\(min(100,Int((level*4).rounded())*25))percent")
+                Text("\(percent)%")
+            }
+        }.accessibilityElement(children:.combine)
+        .onAppear {
+            wasMonitoring=UIDevice.current.isBatteryMonitoringEnabled
+            UIDevice.current.isBatteryMonitoringEnabled=true
+            refresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for:UIDevice.batteryLevelDidChangeNotification)) { _ in refresh() }
+        .onReceive(NotificationCenter.default.publisher(for:UIApplication.didBecomeActiveNotification)) { _ in refresh() }
+        .onDisappear { if !wasMonitoring { UIDevice.current.isBatteryMonitoringEnabled=false } }
+    }
+}
+#endif
+
+struct ReaderContents:View {
+    let book:Book
+    let chapters:[Chapter]
+    let current:Int
+    let marks:[PageMark]
+    let close:()->Void
+    let choose:(Int,Int)->Void
+    let remove:(PageMark)->Void
+    @State private var bookmarks=false
+    @State private var seeking:Int?
+    @State private var scrubbing=false
+    @State private var railDragging=false
+    @Environment(\.colorScheme) private var scheme
+    @Namespace private var tabs
+    private var ink:Color { scheme == .dark ? Color(hex:0x85baff):Color(hex:0x245da5) }
+    private var paper:Color { scheme == .dark ? Color(hex:0x17191e):Color(hex:0xfafaf9) }
+    var body:some View {
+        VStack(spacing:0) {
+            HStack(spacing:16) {
+                Cover(book:book).frame(width:50,height:72)
+                VStack(alignment:.leading,spacing:7) {
+                    Text(book.title).font(.system(size:21,weight:.semibold,design:.serif)).lineLimit(2)
+                    if !book.author.isEmpty { Text(book.author).font(.subheadline).foregroundStyle(.secondary).lineLimit(1) }
+                }
+                Spacer(minLength:0)
+                Button(action:close) {
+                    Image(systemName:"xmark").font(.system(size:14,weight:.semibold)).foregroundStyle(scheme == .dark ? Color.white:Color(hex:0x323942))
+                        .frame(width:36,height:36).background(.primary.opacity(0.055),in:Circle()).frame(width:46,height:46).contentShape(Rectangle())
+                }.accessibilityLabel("关闭目录")
+            }.padding(.horizontal,23).padding(.top,28).padding(.bottom,18)
+            HStack(spacing:26) {
+                tab(false,"目录",chapters.count)
+                tab(true,"书签",marks.count)
+                Spacer()
+            }.padding(.horizontal,25)
+            Divider().opacity(0.54)
+            if bookmarks {
+                if marks.isEmpty {
+                    VStack(spacing:14) {
+                        Image(systemName:"bookmark").font(.system(size:34,weight:.light)).foregroundStyle(.tertiary)
+                        Text("轻点阅读菜单右上角的书签，留住这一页").font(.subheadline).foregroundStyle(.secondary)
+                    }.frame(maxWidth:.infinity,maxHeight:.infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing:0) {
+                            ForEach(marks) { mark in
+                                let target=mark.position(in:chapters,book:book)
+                                HStack(alignment:.top,spacing:8) {
+                                    Button {
+                                        if let target { choose(target,mark.offset) }
+                                    } label:{
+                                        VStack(alignment:.leading,spacing:9) {
+                                            Text(mark.title).font(.headline).lineLimit(1)
+                                            Text(mark.quote).font(.system(size:15,design:.serif)).lineSpacing(5)
+                                                .foregroundStyle(.secondary).lineLimit(3)
+                                            Text(target == nil ? "当前版本未找到此章":"标记时 · 本章第 \(mark.page) 页")
+                                                .font(.caption).foregroundStyle(.secondary)
+                                        }.frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,18).contentShape(Rectangle())
+                                    }.disabled(target==nil)
+                                    Button { remove(mark) } label:{
+                                        Image(systemName:"bookmark.fill").foregroundStyle(ribbonColor).frame(width:44,height:48).contentShape(Rectangle())
+                                    }.accessibilityLabel("移除此书签")
+                                }
+                                Divider().opacity(0.48)
+                            }
+                        }.padding(.leading,25).padding(.trailing,14).padding(.bottom,25)
+                    }
+                }
+            } else {
+                let marked=Set(marks.compactMap{$0.position(in:chapters,book:book)})
+                ScrollViewReader { proxy in
+                    if chapters.count>1 {
+                        let n=min(chapters.count-1,max(0,seeking ?? current))
+                        VStack(spacing:2) {
+                            HStack {
+                                Text(chapters[n].title).font(.subheadline.weight(.medium)).lineLimit(1)
+                                Spacer()
+                                Text("\(n+1) / \(chapters.count)").monospacedDigit().font(.caption).foregroundStyle(.secondary)
+                            }
+                            Slider(value:Binding(get:{Double(n)},set:{ value in
+                                let dest=Int(value.rounded())
+                                seeking=dest
+                                if !scrubbing { proxy.scrollTo(dest,anchor:.center) }
+                            }),in:0...Double(chapters.count-1),step:1) { active in
+                                scrubbing=active
+                                if !active { proxy.scrollTo(seeking ?? current,anchor:.center) }
+                            }.accessibilityLabel("快速定位章节").tint(ink)
+                        }.padding(.horizontal,16).padding(.vertical,10).crystal(RoundedRectangle(cornerRadius:20))
+                            .padding(.horizontal,16).padding(.vertical,9)
+                    }
+                    ScrollView {
+                        LazyVStack(spacing:2) {
+                            ForEach(chapters.indices,id:\.self) { n in
+                                // 顶部滑块、右侧拖动条与列表高亮共用同一个定位值，三者始终对齐。
+                                let active=n==(seeking ?? current)
+                                Button { choose(n,0) } label:{
+                                    HStack(spacing:12) {
+                                        Group {
+                                            if active { Image(systemName:"text.alignleft").font(.system(size:15,weight:.semibold)) }
+                                            else { Text(String(format:"%02d",n+1)).font(.system(size:12,design:.rounded)).monospacedDigit().foregroundStyle(.tertiary) }
+                                        }.frame(minWidth:24)
+                                        Text(chapters[n].title).font(.system(size:16,weight:active ? .semibold:.regular))
+                                            .lineLimit(2).multilineTextAlignment(.leading)
+                                        Spacer(minLength:4)
+                                        if marked.contains(n) { Image(systemName:"bookmark.fill").font(.system(size:13)).foregroundStyle(ribbonColor).accessibilityLabel("含书签") }
+                                    }.padding(.horizontal,14).padding(.vertical,9).frame(minHeight:54)
+                                    .foregroundStyle(active ? ink:Color.primary)
+                                    .background(active ? ink.opacity(0.09):(seeking==n ? ink.opacity(0.055):Color.clear),in:RoundedRectangle(cornerRadius:15))
+                                    .contentShape(Rectangle())
+                                }.id(n)
+                            }
+                        }.padding(.horizontal,12).padding(.vertical,12)
+                    }.onAppear { proxy.scrollTo(seeking ?? current,anchor:.center) }
+                    .overlay {
+                        GeometryReader { rg in
+                            let h=rg.size.height
+                            let top:CGFloat=18
+                            let trackH=max(40,h-2*top)
+                            let n=min(chapters.count-1,max(0,seeking ?? current))
+                            let frac=chapters.count>1 ? Double(n)/Double(chapters.count-1):0
+                            ZStack {
+                                // 只在右侧 34pt 窄条上接管拖动，避免抢走目录列表自身的滚动。
+                                HStack(spacing:0) {
+                                    Spacer(minLength:0)
+                                    Color.clear.frame(width:34)
+                                        .contentShape(Rectangle())
+                                        .gesture(DragGesture(minimumDistance:0,coordinateSpace:.local)
+                                            .onChanged { v in
+                                                railDragging=true
+                                                let f=min(1,max(0,(v.location.y-top)/trackH))
+                                                let k=Int(round(f*Double(chapters.count-1)))
+                                                if seeking != k { seeking=k }
+                                                proxy.scrollTo(k,anchor:.center)
+                                            }
+                                            .onEnded { _ in railDragging=false }
+                                        )
+                                }.frame(maxWidth:.infinity,maxHeight:.infinity)
+                                Capsule().fill(.primary.opacity(railDragging ? 0.30:0.16))
+                                    .frame(width:5,height:trackH)
+                                    .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topTrailing)
+                                    .padding(.trailing,7).padding(.top,top)
+                                    .allowsHitTesting(false)
+                                Circle().fill(ink).frame(width:17,height:17)
+                                    .shadow(color:.black.opacity(0.2),radius:3,y:1)
+                                    .overlay(Circle().stroke(Color.white.opacity(0.92),lineWidth:2))
+                                    // x 偏移让圆点圆心落在轨道中心线上（轨道 5pt 宽，右内边距 7pt）。
+                                    .offset(x:6,y:top+CGFloat(frac)*trackH-8.5)
+                                    .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topTrailing)
+                                    .padding(.trailing,7)
+                                    .allowsHitTesting(false)
+                                if railDragging {
+                                    Text(chapters[n].title).font(.caption.weight(.medium)).lineLimit(1)
+                                        .padding(.horizontal,10).padding(.vertical,7)
+                                        .background(.regularMaterial,in:Capsule())
+                                        .frame(width:210,alignment:.trailing)
+                                        .offset(y:top+CGFloat(frac)*trackH-32)
+                                        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topTrailing)
+                                        .padding(.trailing,26)
+                                        .allowsHitTesting(false)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }.background(alignment:.top) {
+            LinearGradient(colors:[ink.opacity(0.085),.clear],startPoint:.topLeading,endPoint:.bottom).frame(height:200)
+        }.background(paper).buttonStyle(.plain)
+        .overlay(alignment:.top) {
+            Capsule().fill(.primary.opacity(scheme == .dark ? 0.30:0.18))
+                .frame(width:32,height:3.5).padding(.top,10)
+                .allowsHitTesting(false).accessibilityHidden(true)
+        }
+        .presentationDragIndicator(.hidden)
+        #if os(macOS)
+        .frame(width:384,height:610)
+        #endif
+    }
+    private func tab(_ saved:Bool,_ title:String,_ count:Int)->some View {
+        Button {
+            withAnimation(.easeOut(duration:0.18)) { bookmarks=saved }
+        } label:{
+            HStack(alignment:.firstTextBaseline,spacing:5) {
+                Text(title).font(.system(size:17,weight:.semibold))
+                Text("\(count)").font(.system(size:12,weight:.medium,design:.rounded))
+            }.foregroundStyle(bookmarks==saved ? Color.primary:Color.secondary)
+                .frame(height:45).contentShape(Rectangle()).overlay(alignment:.bottom) {
+                    if bookmarks==saved { Capsule().fill(ink).frame(width:23,height:3).matchedGeometryEffect(id:"line",in:tabs) }
+                }
+        }.accessibilityAddTraits(bookmarks==saved ? .isSelected:[])
+    }
+}
+#if os(iOS)
+import AVFAudio
+
+// Scope audio observation to unobstructed reading, leaving other audio playing.
+private struct VolumePaging:ViewModifier {
+    let enabled:Bool
+    let turn:(Int)->Void
+    @State private var token:NSKeyValueObservation?
+    func body(content:Content)->some View {
+        content.onChange(of:enabled,initial:true) { _,active in
+            if active { start() } else { stop() }
+        }.onDisappear { stop() }
+    }
+    private func start() {
+        guard token==nil else { return }
+        let session=AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.ambient,mode:.default)
+            try session.setActive(true)
+            token=session.observe(\.outputVolume,options:[.old,.new]) { _,event in
+                guard let before=event.oldValue,let after=event.newValue,before != after else { return }
+                DispatchQueue.main.async {
+                    guard token != nil, UIApplication.shared.applicationState == .active else { return }
+                    turn(after<before ? 1:-1)
+                }
+            }
+        } catch { try? session.setActive(false) }
+    }
+    private func stop() {
+        guard let token else { return }
+        token.invalidate()
+        self.token=nil
+        try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation)
+    }
+}
+
+extension Reader {
+    // 仿真翻页的整页视图：纸张底色 + 顶部章节名 + 正文 + 底部页码条
+    @ViewBuilder fileprivate func curlSheet(_ pos:TurningPaper.Position)->some View {
+        let layout=leaves[pos.chapter]?.layout
+        let count=layout?.ranges.count ?? 1
+        let frac=(Double(pos.chapter)+Double(pos.page+1)/Double(max(1,count)))/Double(max(1,chapters.count))
+        let pct=Int((min(1,max(0,frac))*100).rounded())
+        let chapterTitle=chapters.indices.contains(pos.chapter) ? chapters[pos.chapter].title:book.title
+        ZStack {
+            style.paper.background.ignoresSafeArea()
+            VStack(spacing:0) {
+                Color.clear.frame(height:CGFloat(pinned ? max(68.0,style.marginTop):style.marginTop+30))
+                GeometryReader { proxy in
+                    if let layout,layout.ranges.indices.contains(pos.page) {
+                        PrintedPage(layout:layout,page:pos.page).equatable()
+                            .frame(width:proxy.size.width,height:proxy.size.height).clipped()
+                    }
+                }
+                if !hideFolio {
+                    HStack {
+                        Text("\(pos.page+1) / \(count) 页　\(pct)%")
+                        Spacer()
+                        Text(Date(),style:.time)
+                        ReaderBattery()
+                    }.font(.system(size:11).monospacedDigit()).foregroundStyle(style.paper.ink.opacity(0.48)).frame(height:CGFloat(style.marginBottom))
+                }
+            }
+            .padding(.horizontal,fixed ? 0:style.margin).frame(maxWidth:fixed ? .infinity:720)
+            .overlay(alignment:.topLeading) {
+                if !pinned {
+                    HStack(spacing:5) {
+                        Text("《"+book.title+"》").lineLimit(1)
+                        Text("·")
+                        Text(chapterTitle).lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength:0)
+                    }.font(.system(size:12)).foregroundStyle(style.paper.ink.opacity(0.48))
+                        .frame(maxWidth:.infinity,alignment:.leading)
+                        .frame(height:30).padding(.horizontal,6).allowsHitTesting(false)
+                }
+            }
+        }
+    }
+}
+// UIKit controls the curl under the finger. Only completed turns change progress.
+private struct TurningPaper:UIViewControllerRepresentable {
+    struct Position:Equatable {
+        let chapter:Int,page:Int
+    }
+    let leaves:[Int:PreparedLeaf]
+    let position:Position
+    let completed:(Position)->Void
+    let tap:(CGFloat)->Void
+    let up:()->Void
+    // 整页卷页：为每个位置生成包含页眉/正文/页码条的完整页面
+    let page:(Position)->AnyView
+    func adjacent(_ pos:Position,_ delta:Int)->Position? {
+        if let layout=leaves[pos.chapter]?.layout,layout.ranges.indices.contains(pos.page+delta) {
+            return Position(chapter:pos.chapter,page:pos.page+delta)
+        }
+        let other=pos.chapter+delta
+        guard let leaf=leaves[other] else {return nil}
+        let count=leaf.layout?.ranges.count ?? 1
+        return Position(chapter:other,page:delta>0 ? 0:count-1)
+    }
+    private final class Leaf:UIHostingController<AnyView> {
+        let position:Position
+        init(_ pos:Position,_ content:AnyView) {
+            position=pos
+            super.init(rootView:content)
+            safeAreaRegions=[]
+            view.backgroundColor = .clear
+        }
+        @MainActor required dynamic init?(coder:NSCoder){fatalError("Unavailable")}
+    }
+    @MainActor final class Coordinator:NSObject,UIPageViewControllerDataSource,UIPageViewControllerDelegate {
+        var model:TurningPaper
+        var animating=false
+        var interactive=false
+        var pending:TurningPaper?
+        init(_ value:TurningPaper){model=value}
+        func controller(_ pos:Position)->UIViewController? {
+            guard let leaf=model.leaves[pos.chapter] else{return nil}
+            if let image=leaf.image {
+                return Leaf(pos,AnyView(Image(decorative:image,scale:1).resizable().scaledToFit()))
+            }
+            guard let layout=leaf.layout,layout.ranges.indices.contains(pos.page) else{return nil}
+            return Leaf(pos,model.page(pos))
+        }
+        func neighbor(_ vc:UIViewController,_ delta:Int)->UIViewController? {
+            guard let p=(vc as? Leaf)?.position,let next=model.adjacent(p,delta) else{return nil}
+            return controller(next)
+        }
+        func pageViewController(_ pageViewController:UIPageViewController,viewControllerBefore vc:UIViewController)->UIViewController? {neighbor(vc,-1)}
+        func pageViewController(_ pageViewController:UIPageViewController,viewControllerAfter vc:UIViewController)->UIViewController? {neighbor(vc,1)}
+        func pageViewController(_ vc:UIPageViewController,willTransitionTo pendingViewControllers:[UIViewController]) {
+            interactive=true
+        }
+        func pageViewController(_ vc:UIPageViewController,didFinishAnimating finished:Bool,previousViewControllers:[UIViewController],transitionCompleted completed:Bool) {
+            interactive=false
+            if completed,let pos=(vc.viewControllers?.first as? Leaf)?.position {
+                model.completed(pos)
+            }
+        }
+        @objc func tapped(_ recognizer:UITapGestureRecognizer) {
+            guard !interactive,!animating,let view=recognizer.view else{return}
+            model.tap(recognizer.location(in:view).x/max(1,view.bounds.width))
+        }
+        @objc func upward(){if !interactive && !animating {model.up()}}
+        func show(_ item:TurningPaper,on vc:UIPageViewController) {
+            if animating {pending=item;return}
+            let old=(vc.viewControllers?.first as? Leaf)?.position
+            let changed=model.leaves[item.position.chapter]?.layout?.engine !== item.leaves[item.position.chapter]?.layout?.engine
+            model=item
+            guard !interactive,old != item.position || changed,let target=controller(item.position) else{return}
+            let forward=old.map{item.position.chapter != $0.chapter ? item.position.chapter>$0.chapter:item.position.page>$0.page} ?? true
+            let animate=old.map{item.adjacent($0,forward ? 1:-1)==item.position} ?? false
+            animating=animate
+            vc.setViewControllers([target],direction:forward ? .forward:.reverse,animated:animate) { [weak self,weak vc] _ in
+                guard let self,let vc else{return}
+                self.animating=false
+                if let next=self.pending {self.pending=nil;self.show(next,on:vc)}
+            }
+        }
+    }
+    func makeCoordinator()->Coordinator {Coordinator(self)}
+    func makeUIViewController(context:Context)->UIPageViewController {
+        let vc=UIPageViewController(transitionStyle:.pageCurl,navigationOrientation:.horizontal)
+        vc.view.backgroundColor = .clear
+        vc.dataSource=context.coordinator;vc.delegate=context.coordinator
+        for gesture in vc.gestureRecognizers where gesture is UITapGestureRecognizer {gesture.isEnabled=false}
+        vc.view.addGestureRecognizer(UITapGestureRecognizer(target:context.coordinator,action:#selector(Coordinator.tapped(_:))))
+        let up=UISwipeGestureRecognizer(target:context.coordinator,action:#selector(Coordinator.upward))
+        up.direction = .up;vc.view.addGestureRecognizer(up)
+        vc.view.layer.speed=0.78
+        context.coordinator.show(self,on:vc)
+        return vc
+    }
+    func updateUIViewController(_ vc:UIPageViewController,context:Context){context.coordinator.show(self,on:vc)}
+}
+#endif
+
+
+private struct PreparedLeaf {
+    let layout:Typesetter?
+    let image:CGImage?
+}
+#if os(iOS)
+// Explicit jumps and volume keys are separate from native scroll notifications.
+@MainActor private final class ScrollHandle {
+    weak var view:ContinuousPaper.Surface?
+}
+
+private struct ContinuousPaper:UIViewRepresentable {
+    let leaves:[Int:PreparedLeaf]
+    let chapter:Int
+    let anchor:Int
+    let request:Int
+    let handle:ScrollHandle
+    let moved:(Int,Int,Int)->Void
+    let retry:(Int)->Void
+    let failed:Set<Int>
+    let tapped:(CGFloat)->Void
+
+    func makeUIView(context:Context)->Surface {
+        let surface=Surface()
+        surface.delegate=surface
+        surface.showsVerticalScrollIndicator=false
+        surface.contentInsetAdjustmentBehavior = .never
+        surface.alwaysBounceVertical=true
+        surface.addGestureRecognizer(UITapGestureRecognizer(target:surface,action:#selector(Surface.tap(_:))))
+        handle.view=surface
+        return surface
+    }
+    func updateUIView(_ view:Surface,context:Context){view.update(self)}
+
+    final class Tile:UIView {
+        var layout:Typesetter?
+        var number=0
+        override func draw(_ rect:CGRect) {
+            guard let layout,let cg=UIGraphicsGetCurrentContext() else {return}
+            layout.draw(number,in:cg,size:layout.rect.boundingBox.size)
+        }
+    }
+
+    final class Surface:UIScrollView,UIScrollViewDelegate {
+        struct Key:Hashable {let chapter:Int,number:Int}
+        struct Row {
+            var key:Key {Key(chapter:chapter,number:number)}
+            let chapter:Int,number:Int,frame:CGRect
+        }
+        private var rows=[Row]()
+        private var visible=[Key:UIView]()
+        private var model:ContinuousPaper?
+        private var builtSize=CGSize.zero
+        private var changing=false
+        private var lastRow = -1
+        @objc func tap(_ gesture:UITapGestureRecognizer){
+            let point=gesture.location(in:self)
+            if let row=rows.first(where:{$0.frame.contains(point)}),model?.failed.contains(row.chapter)==true {
+                model?.retry(row.chapter);return
+            }
+            model?.tapped(point.x/max(1,bounds.width))
+        }
+        func advance(_ d:Int,animated:Bool) {
+            let target=contentOffset.y+CGFloat(d)*max(1,bounds.height-45)
+            setContentOffset(CGPoint(x:0,y:max(0,min(target,contentSize.height-bounds.height))),animated:animated)
+        }
+        override func layoutSubviews(){
+            super.layoutSubviews()
+            if builtSize != bounds.size,let model { update(model) }
+            displayTiles()
+        }
+        func update(_ next:ContinuousPaper){
+            guard !changing else {return}
+            let prior=model
+            model=next
+            guard bounds.width>0,bounds.height>0 else {return}
+            let oldRow=rows.first { $0.frame.maxY>max(0,contentOffset.y) }
+            let rel=contentOffset.y-(oldRow?.frame.minY ?? 0)
+            let jump=prior?.request != next.request || builtSize != bounds.size ||
+                prior?.leaves[next.chapter]?.layout?.engine !== next.leaves[next.chapter]?.layout?.engine
+            let keys=next.leaves.keys.sorted()
+            if !jump,prior?.leaves.keys.sorted()==keys,prior?.failed==next.failed {return}
+            changing=true
+            defer {changing=false}
+            if jump || prior?.failed != next.failed {
+                visible.values.forEach{$0.removeFromSuperview()}
+                visible.removeAll()
+            }
+            rows.removeAll(keepingCapacity:true)
+            builtSize=bounds.size;lastRow = -1
+            var y:CGFloat=0,target:CGFloat=0
+            for k in Set(keys).union(next.failed).sorted() {
+                let leaf=next.leaves[k]
+                let layout=leaf?.layout
+                let count=layout?.ranges.count ?? 1
+                let targetPage=jump && k==next.chapter ? (layout?.page(for:next.anchor) ?? 0):-1
+                for n in 0..<count {
+                    let h:CGFloat
+                    if let layout { h=layout.heights[n] }
+                    else if let image=leaf?.image { h=ceil(bounds.width*CGFloat(image.height)/CGFloat(image.width))+6 }
+                    else {h=86}
+                    let box=CGRect(x:0,y:y,width:bounds.width,height:h)
+                    rows.append(Row(chapter:k,number:n,frame:box))
+                    if !jump,let oldRow,oldRow.chapter==k,oldRow.number==n {target=y+rel}
+                    if n==targetPage {
+                        target=y
+                        if let layout,next.anchor>layout.ranges[n].location {
+                            let frame=layout.frame(n)
+                            let lines=CTFrameGetLines(frame) as! [CTLine]
+                            if let line=lines.lastIndex(where:{ CTLineGetStringRange($0).location<=next.anchor }){
+                                target+=top(frame,lines[line],line,layout)
+                            }
+                        }
+                    }
+                    y+=h
+                }
+            }
+            // A short chapter must remain reachable at the top until its neighbor arrives.
+            let tail=rows.last?.frame.minY ?? 0
+            contentSize=CGSize(width:bounds.width,height:max(y,tail+bounds.height))
+            let newY=max(0,min(target,contentSize.height-bounds.height))
+            if jump || abs(newY-contentOffset.y)>0.5 {
+                contentOffset=CGPoint(x:0,y:newY)
+            }
+            displayTiles()
+        }
+        private func top(_ frame:CTFrame,_ line:CTLine,_ i:Int,_ layout:Typesetter)->CGFloat {
+            var p=CGPoint.zero,ascent:CGFloat=0
+            CTFrameGetLineOrigins(frame,CFRange(location:i,length:1),&p)
+            CTLineGetTypographicBounds(line,&ascent,nil,nil)
+            return max(0,layout.rect.boundingBox.height-p.y-ascent)
+        }
+        private func displayTiles(){
+            guard let model,!rows.isEmpty else{return}
+            let window=bounds.insetBy(dx:0,dy:-bounds.height*0.65)
+            var unused=Set(visible.keys)
+            for row in rows {
+                if row.frame.minY>window.maxY {break}
+                guard row.frame.intersects(window) else {continue}
+                let key=row.key
+                unused.remove(key)
+                if let tile=visible[key] {
+                    if tile.frame != row.frame {tile.frame=row.frame}
+                    continue
+                }
+                let v:UIView
+                if let layout=model.leaves[row.chapter]?.layout {
+                    let tile=Tile(frame:row.frame);tile.layout=layout;tile.number=row.number;tile.backgroundColor = .clear
+                    tile.isOpaque=false;tile.isAccessibilityElement=true
+                    let range=layout.ranges[row.number]
+                    tile.accessibilityLabel=(layout.content.string as NSString).substring(with:NSRange(location:range.location,length:range.length))
+                    v=tile
+                }else if let img=model.leaves[row.chapter]?.image {
+                    let image=UIImageView(image:UIImage(cgImage:img));image.contentMode = .scaleAspectFit
+                    image.frame=row.frame;v=image
+                }else{
+                    let label=UILabel(frame:row.frame);label.textAlignment = .center;label.text="载入失败，轻点重试";v=label
+                }
+                addSubview(v);visible[key]=v
+            }
+            for key in unused {visible.removeValue(forKey:key)?.removeFromSuperview()}
+        }
+        func commit(_ precise:Bool=true){
+            guard !changing,let model,
+                  let i=rows.firstIndex(where:{$0.frame.maxY>max(0,contentOffset.y)}) else {return}
+            let row=rows[i]
+            guard model.leaves[row.chapter] != nil,precise || i != lastRow else{return}
+            lastRow=i
+            var offset=0
+            if let layout=model.leaves[row.chapter]?.layout {
+                offset=layout.ranges[row.number].location
+                if precise && contentOffset.y-row.frame.minY>1 {
+                    let frame=layout.frame(row.number)
+                    let lines=CTFrameGetLines(frame) as! [CTLine]
+                    let y=contentOffset.y-row.frame.minY
+                    if let n=lines.indices.last(where:{top(frame,lines[$0],$0,layout)<=y+1}){
+                        offset=CTLineGetStringRange(lines[n]).location
+                    }
+                }
+            }
+            model.moved(row.chapter,row.number,offset)
+        }
+        func scrollViewDidScroll(_ scrollView:UIScrollView){commit(false)}
+        func scrollViewDidEndDecelerating(_ scrollView:UIScrollView){commit()}
+        func scrollViewDidEndScrollingAnimation(_ scrollView:UIScrollView){commit()}
+        func scrollViewDidEndDragging(_ scrollView:UIScrollView,willDecelerate decelerate:Bool){if !decelerate {commit()}}
+    }
+}
+#endif
