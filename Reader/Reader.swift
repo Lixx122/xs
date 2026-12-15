@@ -1072,7 +1072,8 @@ struct ReaderSearch:View {
         .background(page.ignoresSafeArea())
         .task {
             if fixed { state="图文书籍暂不支持全文搜索" }
-            try? await Task.sleep(for:.milliseconds(180))
+            // 等整页从右侧滑入结束再聚焦弹键盘，避免键盘顶起页面与滑入动画同时进行而卡顿
+            try? await Task.sleep(for:.milliseconds(480))
             if !Task.isCancelled { focused=true }
         }
         .onChange(of:query) { _,_ in schedule() }

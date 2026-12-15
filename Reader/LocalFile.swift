@@ -279,16 +279,22 @@ private final class TextIndex {
         let out=try FileHandle(forWritingTo:url)
         defer { try? out.close() }
         try out.seekToEnd()
-        var result=[Chapter](),title=label,part=1
+        var result=[Chapter](),title=label,chapterStart=offset,hasText=false
         let heading=try NSRegularExpression(pattern:#"(?im)^[ \t　]*(?:第[零一二三四五六七八九十百千万两〇\d]+[部卷回章节篇]|chapter\s+[ivxlcdm\d]+\b|#{1,6} )[^\r\n]{0,82}$"#)
-        func store(_ text:String)throws {
+        // 同一章正文可能跨多个 16KB 读取块：块内只续写正文，不在块边界另起「· 2」新章；
+        // 只有遇到下一个章节标题行或读到文件末尾时才结束当前章。
+        func write(_ text:String)throws {
             let value=text.clean
             if value.isEmpty { return }
             let bytes=Data(value.utf8)
-            guard chapters<32000,bytes.count<=200000,offset+bytes.count<=300_000_000 else {throw Issue("文档展开后过大")}
+            guard chapters<32000,offset+bytes.count<=300_000_000 else {throw Issue("文档展开后过大")}
             try out.write(contentsOf:bytes)
-            result.append(Chapter(title:part==1 ? title:"\(title) · \(part)",start:offset,length:bytes.count))
-            offset+=bytes.count;part+=1;chapters+=1
+            offset+=bytes.count;hasText=true
+        }
+        func finish() {
+            guard hasText else { return }
+            result.append(Chapter(title:title,start:chapterStart,length:offset-chapterStart))
+            chapters+=1;hasText=false
         }
         let utf16=data.starts(with:[255,254]) || data.starts(with:[254,255])
         let encoding:String.Encoding=utf16 ? (data.first==255 ? .utf16LittleEndian:.utf16BigEndian):.utf8
@@ -327,13 +333,16 @@ private final class TextIndex {
                 let source=raw as NSString
                 var first=0
                 for m in heading.matches(in:raw,range:NSRange(location:0,length:source.length)) {
-                    try store(source.substring(with:NSRange(location:first,length:m.range.location-first)))
-                    title=source.substring(with:m.range).clean;part=1
+                    try write(source.substring(with:NSRange(location:first,length:m.range.location-first)))
+                    finish()
+                    title=source.substring(with:m.range).clean
+                    chapterStart=offset
                     first=NSMaxRange(m.range)
                 }
-                try store(source.substring(from:first))
+                try write(source.substring(from:first))
             }
         }
+        finish()
         return result
     }
 }
