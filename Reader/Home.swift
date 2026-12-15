@@ -97,7 +97,7 @@ struct Home:View {
                 if ns.domain != NSCocoaErrorDomain || ns.code != NSUserCancelledError { library.message = error.localizedDescription }
             }
         }
-        .alert("纸舟",isPresented:Binding(get:{ library.message != nil },set:{if !$0 { library.message=nil }})) {
+        .alert("阅读",isPresented:Binding(get:{ library.message != nil },set:{if !$0 { library.message=nil }})) {
             Button("好") { library.message = nil }
         } message:{ Text(library.message ?? "") }
         #if os(iOS)
