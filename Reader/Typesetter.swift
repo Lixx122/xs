@@ -109,9 +109,12 @@ struct Typography: Equatable, Codable {
     var paper = Paper.white
     // 自定义纸底色（0xRRGGBB）；nil 表示用预设纸张
     var customBackground:Int? = nil
+    // 小标题（页眉）到屏幕顶边的距离、信息栏（页脚）到屏幕底边的距离；nil 表示跟随系统安全区
+    var headPos:Double? = nil
+    var footPos:Double? = nil
 
     enum CodingKeys: String, CodingKey {
-        case font, fontSchema, weight, size, kern, spacing, paragraphGap, margin, marginTop, marginBottom, paper, customBackground
+        case font, fontSchema, weight, size, kern, spacing, paragraphGap, margin, marginTop, marginBottom, paper, customBackground, headPos, footPos
     }
 }
 extension Typography {
@@ -130,6 +133,8 @@ extension Typography {
         marginBottom = try c.decodeIfPresent(Double.self,forKey:.marginBottom) ?? 28
         paper = try c.decodeIfPresent(Paper.self,forKey:.paper) ?? .white
         customBackground = try c.decodeIfPresent(Int.self,forKey:.customBackground)
+        headPos = try c.decodeIfPresent(Double.self,forKey:.headPos)
+        footPos = try c.decodeIfPresent(Double.self,forKey:.footPos)
     }
 }
 extension Typography {
@@ -710,14 +715,47 @@ struct ReadingOptions:View {
                 row("上边距",$style.marginTop,0...80,2)
                 row("下边距",$style.marginBottom,0...120,2)
             }
+            // 与安卓「页眉页脚位置」一致：0 表示贴着屏幕最顶／最底边，不调时跟随系统安全区
+            Text("页眉页脚位置").font(.headline).padding(.top,2)
+            VStack(spacing:4) {
+                row("小标题位置",headPosBinding,0...max(80,Self.safeTop+60),1,62)
+                row("信息栏位置",footPosBinding,0...max(80,Self.safeBottom+60),1,62)
+            }
+            Text("0 表示贴着手机屏幕最顶／最底边；不调时跟随系统安全区。调整后正文区域会跟着一起移动。")
+                .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         }
     }
-    func row(_ title:String,_ value:Binding<Double>,_ range:ClosedRange<Double>,_ step:Double)->some View {
+    // 设置页里拿不到阅读页的几何信息，直接取当前窗口的安全区
+    private static var safeTop:Double {
+        #if os(iOS)
+        let scene=UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window=scene?.windows.first { $0.isKeyWindow } ?? scene?.windows.first
+        return Double(window?.safeAreaInsets.top ?? 0)
+        #else
+        return 0
+        #endif
+    }
+    private static var safeBottom:Double {
+        #if os(iOS)
+        let scene=UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window=scene?.windows.first { $0.isKeyWindow } ?? scene?.windows.first
+        return Double(window?.safeAreaInsets.bottom ?? 0)
+        #else
+        return 0
+        #endif
+    }
+    private var headPosBinding:Binding<Double> {
+        Binding(get:{ style.headPos ?? Self.safeTop },set:{ style.headPos=$0 })
+    }
+    private var footPosBinding:Binding<Double> {
+        Binding(get:{ style.footPos ?? Self.safeBottom },set:{ style.footPos=$0 })
+    }
+    func row(_ title:String,_ value:Binding<Double>,_ range:ClosedRange<Double>,_ step:Double,_ titleWidth:CGFloat=44)->some View {
         HStack(spacing:5) {
             VStack(alignment:.leading,spacing:4) {
-                Text(title).font(.system(size:15,weight:.medium)).lineLimit(1).minimumScaleFactor(0.75)
+                Text(title).font(.system(size:15,weight:.medium)).lineLimit(1).minimumScaleFactor(0.6)
                 Text(value.wrappedValue.formatted()).font(.system(size:13).monospacedDigit()).foregroundStyle(accent)
-            }.frame(width:44,alignment:.leading)
+            }.frame(width:titleWidth,alignment:.leading)
             stepButton(title,"minus",value,range,-step)
             GeometryReader { g in
                 let travel=max(1,g.size.width-24)

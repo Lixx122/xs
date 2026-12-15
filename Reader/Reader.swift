@@ -18,6 +18,18 @@ private struct CrossTurn: Equatable {
     let toPage:Int
     let direction:Int
 }
+// 页面几何（对齐安卓 applyHeadFoot + 整屏翻页舞台）：
+// 每一页都是一张铺满整屏的纸，页眉／正文／页脚按各自位置摆在纸面里，翻页时整张纸一起移动。
+struct PageMetrics {
+    var screen:CGSize = .zero
+    var headTop:CGFloat = 0        // 小标题到屏幕顶边的距离
+    var footBottom:CGFloat = 0     // 信息栏到屏幕底边的距离
+    var folioHeight:CGFloat = 0    // 信息栏条带高度（= 下边距）
+    var textX:CGFloat = 0
+    var textTop:CGFloat = 0
+    var textWidth:CGFloat = 0
+    var textHeight:CGFloat = 0
+}
 struct Reader:View {
     @Environment(Library.self) private var library
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -212,88 +224,160 @@ struct Reader:View {
             }
         }
     }
-    private var paperView:some View {
-            VStack(spacing:0) {
-                // 顶部额外留出章节名条带，正文从条带下方开始，不会和章节名重叠
-                Color.clear.frame(height:CGFloat(pinned ? max(68.0,style.marginTop):style.marginTop+30))
-                GeometryReader { proxy in
-                    let key = PageLayout(size:proxy.size,style:style,index:index,version:retry,scroll:rolling)
-                    ZStack {
-                        if let error {
-                            VStack(spacing:14) {
-                                Text(error).multilineTextAlignment(.center)
-                                Button("重试") { retry += 1 }
-                                Button("退出阅读") { exitReader() }
-                            }
-                        } else if rolling && ready && layoutKey?.scroll==true {
-                            #if os(iOS)
-                            ContinuousPaper(leaves:leaves,chapter:index,anchor:anchor,request:request,handle:scrollHandle,
-                                moved:{ n,p,o in
-                                    guard leaves[n] != nil else{return}
-                                    index=n;page=p;anchor=o;record()
-                                },retry:{jump($0)},failed:failed,tapped:{ x in
-                                    hasRead=true
-                                    if (0.3...0.7).contains(x){toggle()}else{turn(bothNext || x>0.5 ? 1:-1)}
-                                })
-                            #endif
-                        } else if let fixedImage {
-                            Image(decorative:fixedImage,scale:1).resizable().scaledToFit()
-                        } else if let pages, pages.ranges.indices.contains(page) {
-                            sliding(pages,proxy.size)
-                            if let cross, let next=leaves[cross.to]?.layout, next.ranges.indices.contains(cross.toPage) {
-                                let sheet=style.background.opacity(wallpaper.enabled ? 0:1)
-                                ZStack {
-                                    // 起点式整页平移：旧页与新章页并排首尾相接，一起横移
-                                    // 覆盖：向后翻时当前页移走、下一章首页在下面不动；
-                                    // 向前翻时上一章末页从左滑入盖住当前页
-                                    PrintedPage(layout:pages,page:page).equatable()
-                                        .frame(width:proxy.size.width,height:proxy.size.height)
-                                        .background(sheet)
-                                        .overlay(alignment:.topLeading) { runningHeader }
-                                        .overlay(alignment:.trailing) { if cross.direction>0 { edgeShade } }
-                                        .offset(x:cross.direction>0 ? crossOffset:0)
-                                    PrintedPage(layout:next,page:cross.toPage).equatable()
-                                        .frame(width:proxy.size.width,height:proxy.size.height)
-                                        .background(sheet)
-                                        .overlay(alignment:.topLeading) { runningHeader }
-                                        .overlay(alignment:.trailing) { if cross.direction<0 { edgeShade } }
-                                        .zIndex(1)
-                                        .offset(x:cross.direction>0 ? 0:CGFloat(cross.direction)*proxy.size.width+crossOffset)
-                                }.zIndex(5)
-                            }
-                        } else { ProgressView() }
-                    }.frame(width:proxy.size.width,height:proxy.size.height).clipped()
-                    .onAppear { paperSize=proxy.size }
-                    .onChange(of:proxy.size) { _,size in paperSize=size }
-                    .task(id:key) { await load(key) }
-                }
-                if !hideFolio {
-                    // 起点式页脚：左侧页码/总页数 + 全书百分比，右侧时间 + 电量
-                    HStack {
-                        if fixed { Text("\(index+1) / \(chapters.count) 页　\(readPercent)%") } else if let pages { Text("\(page+1) / \(pages.ranges.count) 页　\(readPercent)%") }
-                        Spacer()
-                        Text(Date(),style:.time)
-                        #if os(iOS)
-                        ReaderBattery()
-                        #endif
-                    }.font(.system(size:11).monospacedDigit()).foregroundStyle(style.ink.opacity(0.48)).frame(height:CGFloat(style.marginBottom))
-                }
-            }.padding(.horizontal,fixed ? 0:style.margin).frame(maxWidth:fixed ? .infinity:720)
+    // 窗口安全区：纸面铺满整屏后几何代理不再给安全区，直接取当前窗口
+    private var safeInsets:(top:CGFloat,bottom:CGFloat) {
+        #if os(iOS)
+        let scene=UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window=scene?.windows.first { $0.isKeyWindow } ?? scene?.windows.first
+        let inset=window?.safeAreaInsets ?? .zero
+        return (inset.top,inset.bottom)
+        #else
+        return (0,0)
+        #endif
     }
-    private func sliding(_ layout:Typesetter,_ size:CGSize)->some View {
-        let vertical=turnStyle == .vertical
-        // 页与页首尾相接，整页翻动过程中不会露出缝隙。
-        let stride=vertical ? size.height+12 : size.width
-        // 起点式整页翻动：每页自带纸张底色，翻动时整页（纸张+文字）一起移动，而不是只有文字流动。
+    // 页眉（小标题）与页脚（信息栏）到屏幕边缘的距离；未设置时跟随系统安全区。
+    // 正文区域跟着一起移动（对齐安卓 applyHeadFoot）。
+    private func metrics(_ size:CGSize)->PageMetrics {
+        let safe=safeInsets
+        let head=CGFloat(style.headPos ?? Double(safe.top))
+        let foot=CGFloat(style.footPos ?? Double(safe.bottom))
+        let folio=hideFolio ? 0:CGFloat(style.marginBottom)
+        // 常驻书名操作栏时顶部固定让出导航栏；否则是「小标题位置 + 标题条 30 + 上边距」
+        let top=pinned ? safe.top+max(68,CGFloat(style.marginTop)) : head+30+CGFloat(style.marginTop)
+        let bottom=foot+folio
+        let margin=fixed ? 0:CGFloat(style.margin)
+        let width=max(1,min(size.width-2*margin,720))
+        var m=PageMetrics()
+        m.screen=size
+        m.headTop=head
+        m.footBottom=foot
+        m.folioHeight=folio
+        m.textX=(size.width-width)/2
+        m.textTop=top
+        m.textWidth=width
+        m.textHeight=max(1,size.height-top-bottom)
+        return m
+    }
+    // 一整张纸：纸张底色铺满整屏，页眉／正文／页脚摆在纸面里。
+    // 翻页时整张纸一起移动，页眉页脚跟着纸走，不会两页叠在一起。
+    @ViewBuilder private func pageSheet(_ layout:Typesetter,_ number:Int,_ m:PageMetrics,chapter:Int?=nil,chrome:Bool=false)->some View {
         let sheet=style.background.opacity(wallpaper.enabled ? 0:1)
+        let at=chapter ?? index
+        ZStack(alignment:.topLeading) {
+            sheet
+            PrintedPage(layout:layout,page:number).equatable()
+                .frame(width:m.textWidth,height:m.textHeight)
+                .offset(x:m.textX,y:m.textTop)
+            if !pinned && (chrome || (!controls && panel==nil && ready)) {
+                runningHeader(at)
+                    .frame(width:m.textWidth,height:30,alignment:.leading)
+                    .offset(x:m.textX,y:m.headTop)
+            }
+            if !hideFolio {
+                folioBar(layout,number,at)
+                    .frame(width:m.textWidth,height:m.folioHeight)
+                    .offset(x:m.textX,y:m.screen.height-m.footBottom-m.folioHeight)
+            }
+        }
+        .frame(width:m.screen.width,height:m.screen.height)
+    }
+    // 页眉：跟随每一页一起移动（对齐起点：翻页时页眉跟着纸走，不是钉在屏幕顶上）
+    @ViewBuilder private func runningHeader(_ chapterIndex:Int)->some View {
+        let name=chapters.indices.contains(chapterIndex) ? chapters[chapterIndex].title:book.title
+        HStack(spacing:5) {
+            Text("《"+book.title+"》").lineLimit(1)
+            Text("·")
+            Text(name).lineLimit(1).truncationMode(.middle)
+            Spacer(minLength:0)
+        }.font(.system(size:12)).foregroundStyle(style.ink.opacity(0.48))
+            .frame(maxWidth:.infinity,alignment:.leading)
+            .frame(height:30).padding(.horizontal,6).allowsHitTesting(false)
+    }
+    // 页脚：左侧页码/总页数 + 全书百分比，右侧时间 + 电量；同样跟着纸走
+    @ViewBuilder private func folioBar(_ layout:Typesetter,_ number:Int,_ chapterIndex:Int)->some View {
+        let count=max(1,layout.ranges.count)
+        let frac=(Double(chapterIndex)+Double(number+1)/Double(count))/Double(max(1,chapters.count))
+        let pct=Int((min(1,max(0,frac))*100).rounded())
+        HStack {
+            Text("\(number+1) / \(count) 页　\(pct)%")
+            Spacer()
+            Text(Date(),style:.time)
+            #if os(iOS)
+            ReaderBattery()
+            #endif
+        }.font(.system(size:11).monospacedDigit()).foregroundStyle(style.ink.opacity(0.48))
+    }
+    private var paperView:some View {
+            GeometryReader { screen in
+                let m=metrics(screen.size)
+                let key = PageLayout(size:CGSize(width:m.textWidth,height:m.textHeight),style:style,index:index,version:retry,scroll:rolling)
+                ZStack {
+                    if let error {
+                        VStack(spacing:14) {
+                            Text(error).multilineTextAlignment(.center)
+                            Button("重试") { retry += 1 }
+                            Button("退出阅读") { exitReader() }
+                        }
+                    } else if rolling && ready && layoutKey?.scroll==true {
+                        #if os(iOS)
+                        ContinuousPaper(leaves:leaves,chapter:index,anchor:anchor,request:request,handle:scrollHandle,
+                            moved:{ n,p,o in
+                                guard leaves[n] != nil else{return}
+                                index=n;page=p;anchor=o;record()
+                            },retry:{jump($0)},failed:failed,tapped:{ x in
+                                hasRead=true
+                                if (0.3...0.7).contains(x){toggle()}else{turn(bothNext || x>0.5 ? 1:-1)}
+                            })
+                            .frame(width:m.textWidth,height:m.textHeight)
+                            .offset(x:m.textX,y:m.textTop)
+                        #endif
+                    } else if let fixedImage {
+                        Image(decorative:fixedImage,scale:1).resizable().scaledToFit()
+                            .frame(width:m.textWidth,height:m.textHeight)
+                            .offset(x:m.textX,y:m.textTop)
+                        if !hideFolio {
+                            HStack {
+                                Text("\(index+1) / \(chapters.count) 页　\(readPercent)%")
+                                Spacer()
+                                Text(Date(),style:.time)
+                                #if os(iOS)
+                                ReaderBattery()
+                                #endif
+                            }.font(.system(size:11).monospacedDigit()).foregroundStyle(style.ink.opacity(0.48))
+                                .frame(width:m.textWidth,height:m.folioHeight)
+                                .offset(x:m.textX,y:m.screen.height-m.footBottom-m.folioHeight)
+                        }
+                    } else if let pages, pages.ranges.indices.contains(page) {
+                        sliding(pages,m)
+                        if let cross, let next=leaves[cross.to]?.layout, next.ranges.indices.contains(cross.toPage) {
+                            ZStack {
+                                // 覆盖：向后翻时当前页移走、下一章首页在下面不动；
+                                // 向前翻时上一章末页从左滑入盖住当前页
+                                pageSheet(pages,page,m)
+                                    .overlay(alignment:.trailing) { if cross.direction>0 { edgeShade } }
+                                    .offset(x:cross.direction>0 ? crossOffset:0)
+                                pageSheet(next,cross.toPage,m,chapter:cross.to)
+                                    .overlay(alignment:.trailing) { if cross.direction<0 { edgeShade } }
+                                    .zIndex(1)
+                                    .offset(x:cross.direction>0 ? 0:CGFloat(cross.direction)*m.screen.width+crossOffset)
+                            }.zIndex(5)
+                        }
+                    } else { ProgressView() }
+                }.frame(width:screen.size.width,height:screen.size.height).clipped()
+                .onAppear { paperSize=screen.size }
+                .onChange(of:screen.size) { _,size in paperSize=size }
+                .task(id:key) { await load(key) }
+            }.ignoresSafeArea()
+    }
+    private func sliding(_ layout:Typesetter,_ m:PageMetrics)->some View {
+        let vertical=turnStyle == .vertical
+        // 整屏纸张：页与页首尾相接，翻动过程中不会露出缝隙。
+        let stride=vertical ? m.screen.height+12 : m.screen.width
         // 传送带：只渲染当前可见页与已排队目标页之间的窗口，连点也不会多出整章的视图。
         let lo=max(0,min(page+min(0,ahead)-1,layout.ranges.count-1))
         let hi=min(layout.ranges.count,max(lo+1,page+max(0,ahead)+2))
         return ForEach(lo..<hi,id:\.self) { number in
-            PrintedPage(layout:layout,page:number).equatable()
-                .frame(width:size.width,height:size.height)
-                .background(sheet)
-                .overlay(alignment:.topLeading) { runningHeader }
+            pageSheet(layout,number,m)
                 .overlay(alignment:.trailing) { coverShade(number) }
                 .zIndex(coverZ(number))
                 .offset(x:vertical ? 0:pageOffset(number,stride),
@@ -341,19 +425,6 @@ struct Reader:View {
     // 只有「会移动的那一页」带阴影；不动的那一层在下面，不会被投到
     @ViewBuilder private func coverShade(_ number:Int)->some View {
         if coverActive && ((coverDir > 0 && number >= page) || (coverDir < 0 && number < page)) { edgeShade }
-    }
-    // 页眉：跟随每一页一起移动（对齐起点：翻页时页眉跟着纸走，不是钉在屏幕顶上）
-    @ViewBuilder private var runningHeader:some View {
-        if !pinned && !controls && panel==nil && ready {
-            HStack(spacing:5) {
-                Text("《"+book.title+"》").lineLimit(1)
-                Text("·")
-                Text(title).lineLimit(1).truncationMode(.middle)
-                Spacer(minLength:0)
-            }.font(.system(size:12)).foregroundStyle(style.ink.opacity(0.48))
-                .frame(maxWidth:.infinity,alignment:.leading)
-                .frame(height:30).padding(.horizontal,6).allowsHitTesting(false)
-        }
     }
     @ViewBuilder private var touchView:some View {
             if error == nil {
@@ -1055,46 +1126,16 @@ private struct VolumePaging:ViewModifier {
 }
 
 extension Reader {
-    // 仿真翻页的整页视图：纸张底色 + 顶部章节名 + 正文 + 底部页码条
+    // 仿真翻页的整页视图：整屏纸张底色 + 顶部章节名 + 正文 + 底部页码条（与覆盖翻页同一套几何）
     @ViewBuilder fileprivate func curlSheet(_ pos:TurningPaper.Position)->some View {
-        let layout=leaves[pos.chapter]?.layout
-        let count=layout?.ranges.count ?? 1
-        let frac=(Double(pos.chapter)+Double(pos.page+1)/Double(max(1,count)))/Double(max(1,chapters.count))
-        let pct=Int((min(1,max(0,frac))*100).rounded())
-        let chapterTitle=chapters.indices.contains(pos.chapter) ? chapters[pos.chapter].title:book.title
-        ZStack {
-            style.background.ignoresSafeArea()
-            VStack(spacing:0) {
-                Color.clear.frame(height:CGFloat(pinned ? max(68.0,style.marginTop):style.marginTop+30))
-                GeometryReader { proxy in
-                    if let layout,layout.ranges.indices.contains(pos.page) {
-                        PrintedPage(layout:layout,page:pos.page).equatable()
-                            .frame(width:proxy.size.width,height:proxy.size.height).clipped()
-                    }
-                }
-                if !hideFolio {
-                    HStack {
-                        Text("\(pos.page+1) / \(count) 页　\(pct)%")
-                        Spacer()
-                        Text(Date(),style:.time)
-                        ReaderBattery()
-                    }.font(.system(size:11).monospacedDigit()).foregroundStyle(style.ink.opacity(0.48)).frame(height:CGFloat(style.marginBottom))
-                }
+        GeometryReader { screen in
+            let m=metrics(screen.size)
+            if let layout=leaves[pos.chapter]?.layout, layout.ranges.indices.contains(pos.page) {
+                pageSheet(layout,pos.page,m,chapter:pos.chapter,chrome:true)
+            } else {
+                style.background
             }
-            .padding(.horizontal,fixed ? 0:style.margin).frame(maxWidth:fixed ? .infinity:720)
-            .overlay(alignment:.topLeading) {
-                if !pinned {
-                    HStack(spacing:5) {
-                        Text("《"+book.title+"》").lineLimit(1)
-                        Text("·")
-                        Text(chapterTitle).lineLimit(1).truncationMode(.middle)
-                        Spacer(minLength:0)
-                    }.font(.system(size:12)).foregroundStyle(style.ink.opacity(0.48))
-                        .frame(maxWidth:.infinity,alignment:.leading)
-                        .frame(height:30).padding(.horizontal,6).allowsHitTesting(false)
-                }
-            }
-        }
+        }.ignoresSafeArea()
     }
 }
 // UIKit controls the curl under the finger. Only completed turns change progress.
