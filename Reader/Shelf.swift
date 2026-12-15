@@ -291,6 +291,10 @@ struct Shelf: View {
     @State private var managing = false
     @State private var settingsOpen = false
     @AppStorage("shelf.wall") private var wallMode = false
+    @State private var menuBook: Book?
+    @State private var renameTarget: Book?
+    @State private var renameText = ""
+    @State private var wallLongPressed = false
     let find: ()->Void
     let add: ()->Void
     let folder: ()->Void
@@ -530,15 +534,34 @@ struct Shelf: View {
         }
     }
     private func wallCard(_ b:Book)->some View {
-        ZStack(alignment:.topTrailing) {
-            Button { library.open(b) } label: {
+        let picked=menuBook?.id==b.id
+        return ZStack(alignment:.topTrailing) {
+            Button {
+                if wallLongPressed { wallLongPressed=false;return }
+                library.open(b)
+            } label: {
                 VStack(alignment:.leading,spacing:0) {
                     Cover(book:b,ratio:0.75).frame(maxWidth:.infinity)
+                        .overlay(alignment:.bottomTrailing) {
+                            if picked {
+                                Image(systemName:"checkmark").font(.system(size:13,weight:.bold)).foregroundStyle(.white)
+                                    .frame(width:24,height:24).background(Color(hex:0x20262d),in:Circle())
+                                    .overlay(Circle().stroke(.white,lineWidth:1.5))
+                                    .padding(.trailing,6).padding(.bottom,6)
+                            }
+                        }
+                        .brightness(picked ? -0.25:0)
                     Text(displayTitle(b)).font(.system(size:15.5,weight:.semibold)).lineLimit(2)
                         .multilineTextAlignment(.leading).foregroundStyle(.primary).padding(.top,10)
                     Text(wallStatus(b)).font(.system(size:12.5)).foregroundStyle(.secondary).lineLimit(1).padding(.top,4)
                 }.frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
             }.buttonStyle(.plain)
+            .simultaneousGesture(LongPressGesture(minimumDuration:0.48,maximumDistance:9).onEnded { _ in
+                if wallLongPressed { return }
+                wallLongPressed=true
+                menuBook=b
+                DispatchQueue.main.asyncAfter(deadline:.now()+2) { wallLongPressed=false }
+            })
             if managing {
                 Button { remove=b } label: {
                     Image(systemName:"minus").font(.system(size:13,weight:.bold)).foregroundStyle(.white)
@@ -559,6 +582,24 @@ struct Shelf: View {
                             ForEach(sorted) { b in wallCard(b) }
                         }.padding(.horizontal,24).padding(.top,4).padding(.bottom,30)
                     }.scrollIndicators(.hidden)
+                    .confirmationDialog("",isPresented:Binding(get:{ menuBook != nil },set:{ if !$0 { menuBook=nil } }),titleVisibility:.hidden,presenting:menuBook) { b in
+                        Button("重命名",systemImage:"pencil") {
+                            menuBook=nil
+                            renameText=displayTitle(b)
+                            DispatchQueue.main.asyncAfter(deadline:.now()+0.35) { renameTarget=b }
+                        }
+                        Button("删除",systemImage:"trash",role:.destructive) {
+                            menuBook=nil
+                            DispatchQueue.main.asyncAfter(deadline:.now()+0.35) { remove=b }
+                        }
+                        Button("书籍详情",systemImage:"book") {
+                            menuBook=nil
+                            DispatchQueue.main.asyncAfter(deadline:.now()+0.3) { library.details=b }
+                        }
+                        Button("取消",role:.cancel) { menuBook=nil }
+                    } message: { b in
+                        Text(displayTitle(b))
+                    }
                 }
             } else {
                 header
@@ -585,6 +626,17 @@ struct Shelf: View {
         }
         .confirmationDialog("移出《\(remove?.title ?? "")》？",isPresented:Binding(get:{remove != nil},set:{if !$0 {remove=nil}}),titleVisibility:.visible,presenting:remove) { book in
             Button("移出书架",role:.destructive) { library.remove(book) }
+        }
+        .alert("重命名书籍",isPresented:Binding(get:{ renameTarget != nil },set:{ if !$0 { renameTarget=nil } })) {
+            TextField("输入新的书名",text:$renameText)
+            Button("取消",role:.cancel) { renameTarget=nil }
+            Button("保存") {
+                let value=renameText.trimmingCharacters(in:.whitespacesAndNewlines)
+                if let book=renameTarget, !value.isEmpty { library.rename(book,to:value) }
+                renameTarget=nil
+            }
+        } message: {
+            Text("修改书架显示名称，不影响文件内容。")
         }
     }
 }

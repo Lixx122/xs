@@ -231,6 +231,12 @@ enum Disk {
         state.books.removeAll { $0.id==book.id }
         Disk.discard(book)
     }
+    func rename(_ book:Book,to title:String) {
+        guard let idx=state.books.firstIndex(where:{$0.id==book.id}) else { return }
+        state.books[idx].title=title
+        if current?.id==book.id { current?.title=title }
+        if details?.id==book.id { details?.title=title }
+    }
 }
 
 struct ReadingDay:Codable,Identifiable {
