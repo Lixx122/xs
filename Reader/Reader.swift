@@ -1110,7 +1110,7 @@ struct Reader:View {
     }
     // 提交一次整页平移：从 p0（0=点击翻页，>0=松手时的拖动进度）线性滑到 1 页。
     // 用 SwiftUI 的动画完成回调落地，不再用 asyncAfter 猜时长（早一帧会看到末尾闪跳）。
-    private func startCoverCommit(_ dir:Int,_ p0:Double)->Bool {
+    private func startCoverCommit(_ dir:Int,p0:Double)->Bool {
         // 已经拖到整页：没有剩余位移可动画，直接落地（值不变时 SwiftUI 不会触发完成回调）
         if 1-p0 <= 0.001 {
             ahead=dir;turnDir=dir;turnU=1
@@ -1811,7 +1811,7 @@ struct ReaderContents:View {
             .accessibilityAddTraits(on ? .isSelected:[])
     }
     // 目录页（对齐安卓 tocItems(false)）：书名作者块随内容滚动；章节名 17px 半粗，当前章红色，含书签加「· 已书签」
-    private func directoryPane(width:W)->some View {
+    private func directoryPane(width:CGFloat)->some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment:.leading,spacing:0) {
@@ -1822,7 +1822,7 @@ struct ReaderContents:View {
                         }
                     }.frame(maxWidth:.infinity,alignment:.leading).padding(.top,12).padding(.bottom,10)
                     let flagged=Set(marks.compactMap{$0.position(in:chapters,book:book)})
-                    ForEach(chapters.indices,id:/.self) { n in
+                    ForEach(chapters.indices,id:\.self) { n in
                         Button { choose(n,0) } label:{
                             VStack(alignment:.leading,spacing:6) {
                                 (Text(chapters[n].title).font(.system(size:17,weight:.semibold)).foregroundColor(n==current ? red:fg)
@@ -1866,7 +1866,7 @@ struct ReaderContents:View {
                     }.frame(maxWidth:.infinity).padding(.vertical,38)
                 } else {
                     LazyVStack(spacing:0) {
-                        ForEach(marks.indices,id:/.self) { i in
+                        ForEach(marks.indices,id:\.self) { i in
                             let mark=marks[i]
                             let target=mark.position(in:chapters,book:book)
                             HStack(alignment:.center,spacing:10) {
