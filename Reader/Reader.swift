@@ -160,10 +160,13 @@ struct Reader:View {
         _style = State(initialValue:saved)
     }
     private var title:String { chapters.indices.contains(index) ? chapters[index].title : book.title }
-    private var readPercent:Int {
+    private var readFraction:Double {
         let n = pages?.ranges.count ?? 1
-        let frac = (Double(index) + Double(page+1)/Double(max(1,n))) / Double(max(1,chapters.count))
-        return Int((min(1,max(0,frac))*100).rounded())
+        return (Double(index) + Double(page+1)/Double(max(1,n))) / Double(max(1,chapters.count))
+    }
+    private var readPercentText:String { percentText(readFraction) }
+    private func percentText(_ fraction:Double)->String {
+        String(format:"%.2f%%",min(1,max(0,fraction))*100)
     }
     var body:some View {
         ZStack {
@@ -346,8 +349,9 @@ struct Reader:View {
     // 正文区域跟着一起移动（对齐安卓 applyHeadFoot）。
     private func metrics(_ size:CGSize)->PageMetrics {
         let safe=safeInsets
-        let head=CGFloat(style.headPos ?? Double(safe.top))
-        let foot=CGFloat(style.footPos ?? Double(safe.bottom))
+        // 默认页眉/页脚贴齐安全区边缘（参考图一：页眉文字顶对齐安全区上沿，页脚落在安全区下沿附近）
+        let head=style.headPos.map{CGFloat($0)} ?? max(0,safe.top-9)
+        let foot=style.footPos.map{CGFloat($0)} ?? max(0,safe.bottom-6)
         let folio=hideFolio ? 0:CGFloat(style.marginBottom)
         // 常驻书名操作栏时顶部固定让出导航栏；否则是「小标题位置 + 标题条 30 + 上边距」
         let top=pinned ? safe.top+max(68,CGFloat(style.marginTop)) : head+30+CGFloat(style.marginTop)
@@ -442,14 +446,14 @@ struct Reader:View {
         .shadow(color:Color(hex:0x12233c).opacity(night ? 0.35:0.15),radius:10,y:6)
     }
     // 页脚：左侧 页码/总页数 + 全书百分比（有书签时红 ◆），右侧时间 + 实时电量；同样跟着纸走
-    @ViewBuilder private func folioContent(_ number:Int,_ total:Int,_ pct:Int,_ marked:Bool)->some View {
+    @ViewBuilder private func folioContent(_ number:Int,_ total:Int,_ pct:String,_ marked:Bool)->some View {
         HStack(spacing:0) {
             HStack(spacing:14) {
                 if marked {
                     Text("◆").font(.system(size:8.5)).foregroundStyle(Color(hex:0xd9533f)).padding(.trailing,-7)
                 }
                 Text("\(number)/\(total)")
-                Text("\(pct)%")
+                Text(pct)
             }
             Spacer(minLength:0)
             HStack(spacing:8) {
@@ -459,14 +463,13 @@ struct Reader:View {
                 #endif
             }
         }.font(.system(size:12).monospacedDigit()).tracking(0.12)
-            .foregroundStyle(style.ink.opacity(0.5))
+            .foregroundStyle(style.ink.opacity(0.36))
     }
     @ViewBuilder private func folioBar(_ layout:Typesetter,_ number:Int,_ chapterIndex:Int)->some View {
         let count=max(1,layout.ranges.count)
         let frac=(Double(chapterIndex)+Double(number+1)/Double(count))/Double(max(1,chapters.count))
-        let pct=Int((min(1,max(0,frac))*100).rounded())
         let marked=chapterIndex == index && number == page && pageMark != nil
-        folioContent(number+1,count,pct,marked)
+        folioContent(number+1,count,percentText(frac),marked)
     }
     private var paperView:some View {
             GeometryReader { screen in
@@ -497,7 +500,7 @@ struct Reader:View {
                             .frame(width:m.textWidth,height:m.textHeight)
                             .offset(x:m.textX,y:m.textTop)
                         if !hideFolio && !controls {
-                            folioContent(index+1,chapters.count,readPercent,pageMark != nil)
+                            folioContent(index+1,chapters.count,readPercentText,pageMark != nil)
                                 .frame(width:m.textWidth,height:m.folioHeight)
                                 .offset(x:m.textX,y:m.screen.height-m.footBottom-m.folioHeight)
                         }
@@ -1349,6 +1352,7 @@ extension Typography {
         let defaults=UserDefaults.standard
         let migrated=defaults.bool(forKey:"reader.qidianLayout")
         let layoutV1=defaults.bool(forKey:"reader.refLayoutV1")
+        let layoutV2=defaults.bool(forKey:"reader.refLayoutV2")
         var result:Typography
         if let data=defaults.data(forKey:"type"),let saved=try? JSONDecoder().decode(Self.self,from:data) {
             result=saved
@@ -1372,7 +1376,12 @@ extension Typography {
             defaults.set(true,forKey:"reader.refLayoutV1")
             result.size=20;result.spacing=4;result.paragraphGap=14;result.kern=0;result.weight=2;result.marginTop=26
         }
-        if !migrated || !layoutV1 { result.save() }
+        // 参考图一改版（行距/段距/边距/字重）：一次性对齐 字号20 / 行距8 / 段距11 / 字重0 / 字距0 / 边距20 / 上边距14
+        if !layoutV2 {
+            defaults.set(true,forKey:"reader.refLayoutV2")
+            result.size=20;result.weight=0;result.spacing=8;result.paragraphGap=11;result.kern=0;result.margin=20;result.marginTop=14;result.marginBottom=28
+        }
+        if !migrated || !layoutV1 || !layoutV2 { result.save() }
         return result
     }
     func save() { UserDefaults.standard.set(try? JSONEncoder().encode(self),forKey:"type") }
@@ -1750,6 +1759,15 @@ private struct ReaderBattery:View {
 }
 #endif
 
+// 目录滚动几何：用于右侧定位条与列表滚动位置实时同步
+private struct TOCScrollMetrics:Equatable {
+    var offset:CGFloat=0
+    var height:CGFloat=0
+}
+private struct TOCScrollKey:PreferenceKey {
+    static var defaultValue:TOCScrollMetrics=TOCScrollMetrics()
+    static func reduce(value:inout TOCScrollMetrics,nextValue:()->TOCScrollMetrics) { value=nextValue() }
+}
 struct ReaderContents:View {
     let book:Book
     let chapters:[Chapter]
@@ -1764,6 +1782,7 @@ struct ReaderContents:View {
     @State private var bottomTick=0
     @State private var railActive=false
     @State private var railTarget:Int?
+    @State private var scrollMetrics=TOCScrollMetrics()
     @Environment(\.colorScheme) private var scheme
     private var night:Bool { scheme == .dark }
     private var page:Color { night ? Color(hex:0x1b252b):Color.white }
@@ -2008,6 +2027,17 @@ struct ReaderContents:View {
                     }
                 }
                 .padding(.leading,20).padding(.trailing,46)
+                .background {
+                    GeometryReader { g in
+                        Color.clear.preference(key:TOCScrollKey.self,value:TOCScrollMetrics(
+                            offset:-g.frame(in:.named("tocScroll")).minY,
+                            height:g.size.height))
+                    }
+                }
+            }
+            .coordinateSpace(name:"tocScroll")
+            .onPreferenceChange(TOCScrollKey.self) { metric in
+                if metric != scrollMetrics { scrollMetrics=metric }
             }
             .overlay(alignment:.trailing) {
                 if chapters.count>1 { rail(proxy:proxy) }
@@ -2081,27 +2111,32 @@ struct ReaderContents:View {
         }
         .background(page)
     }
-    // 右侧章节快速定位条（对齐安卓 .tocRail：24×52 圆角灰胶囊 + 上下箭头，拖动时左侧显示章节名气泡）
+    // 右侧章节快速定位条（对齐安卓 .tocRail：24×52 圆角灰胶囊 + 上下箭头，拖动时左侧显示章节名气泡）。
+    // 位置跟随目录真实滚动进度（scrollMetrics），列表上下滑动时同步移动；拖动则按比例定位章节并滚动列表。
     private func rail(proxy:ScrollViewProxy)->some View {
         let n=chapters.count
         let cur=min(n-1,max(0,railTarget ?? current))
-        let frac=n>1 ? CGFloat(cur)/CGFloat(n-1):0
         return GeometryReader { g in
             let top:CGFloat=6
             let trackH=max(40,g.size.height-28)
-            let cy=top+frac*trackH
+            let maxScroll=max(1,scrollMetrics.height-g.size.height)
+            let frac=min(1,max(0,scrollMetrics.offset/maxScroll))
+            let cy=top+CGFloat(frac)*trackH
             ZStack(alignment:.topTrailing) {
                 Color.clear.frame(width:30,height:g.size.height)
                     .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance:0,coordinateSpace:.local).onChanged { v in
+                    .highPriorityGesture(DragGesture(minimumDistance:0,coordinateSpace:.local).onChanged { v in
                         railActive=true
                         let f=min(1,max(0,(v.location.y-top)/trackH))
-                        let k=Int((f*CGFloat(n-1)).rounded())
+                        let k=min(n-1,max(0,Int((f*CGFloat(n-1)).rounded())))
                         if railTarget != k {
                             railTarget=k
                             proxy.scrollTo(k,anchor:.center)
                         }
-                    }.onEnded { _ in railActive=false })
+                    }.onEnded { _ in
+                        railActive=false
+                        railTarget=nil
+                    })
                 VStack(spacing:3) {
                     Image(systemName:"chevron.up").font(.system(size:11,weight:.semibold))
                     Image(systemName:"chevron.down").font(.system(size:11,weight:.semibold))

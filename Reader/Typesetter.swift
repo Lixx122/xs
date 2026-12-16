@@ -80,7 +80,7 @@ enum ReadingFonts {
 enum Paper: Int, CaseIterable, Codable {
     case white, oat, fog, leaf, night
     var title:String { ["明亮","书纸","雾灰","浅青","夜间"][rawValue] }
-    var hexValue:Int { [0xefefef,0xf6f1e6,0xe8e9eb,0xe0ece6,0x191b1e][rawValue] }
+    var hexValue:Int { [0xf6f6f6,0xf6f1e6,0xe8e9eb,0xe0ece6,0x191b1e][rawValue] }
     var background:Color { Color(hex:hexValue) }
     var ink:Color { Color(hex:self == .night ? 0xb8bcc2 : 0x262626) }
 }
@@ -97,14 +97,14 @@ extension Color {
 struct Typography: Equatable, Codable {
     var font = 0
     var fontSchema:Int? = 2
-    var weight:Double? = 2
-    // 起点式紧凑排版：字号略小、行距与段距收紧，避免段落之间出现大片空白。
+    var weight:Double? = 0
+    // 参照图一：字号20 / 行距8 / 段距11 / 字重0 / 左右边距20 / 上边距14
     var size:Double = 20
     var kern:Double = 0
-    var spacing:Double = 4
-    var paragraphGap:Double? = 14
-    var margin:Double = 24
-    var marginTop:Double = 26
+    var spacing:Double = 8
+    var paragraphGap:Double? = 11
+    var margin:Double = 20
+    var marginTop:Double = 14
     var marginBottom:Double = 28
     var paper = Paper.white
     // 自定义纸底色（0xRRGGBB）；nil 表示用预设纸张
@@ -126,10 +126,10 @@ extension Typography {
         weight = try c.decodeIfPresent(Double.self,forKey:.weight)
         size = try c.decodeIfPresent(Double.self,forKey:.size) ?? 20
         kern = try c.decodeIfPresent(Double.self,forKey:.kern) ?? 0
-        spacing = try c.decodeIfPresent(Double.self,forKey:.spacing) ?? 4
+        spacing = try c.decodeIfPresent(Double.self,forKey:.spacing) ?? 8
         paragraphGap = try c.decodeIfPresent(Double.self,forKey:.paragraphGap)
-        margin = try c.decodeIfPresent(Double.self,forKey:.margin) ?? 24
-        marginTop = try c.decodeIfPresent(Double.self,forKey:.marginTop) ?? 26
+        margin = try c.decodeIfPresent(Double.self,forKey:.margin) ?? 20
+        marginTop = try c.decodeIfPresent(Double.self,forKey:.marginTop) ?? 14
         marginBottom = try c.decodeIfPresent(Double.self,forKey:.marginBottom) ?? 28
         paper = try c.decodeIfPresent(Paper.self,forKey:.paper) ?? .white
         customBackground = try c.decodeIfPresent(Int.self,forKey:.customBackground)
@@ -191,7 +191,7 @@ struct Typesetter {
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .justified
         paragraph.lineSpacing = style.spacing
-        paragraph.paragraphSpacing = style.paragraphGap ?? (style.spacing + 4)
+        paragraph.paragraphSpacing = style.paragraphGap ?? 11
         paragraph.firstLineHeadIndent = (style.size + style.kern)*2
         let names=faces ?? Self.families(style.font),family=names[0]
         let color = style.ink.cgColor ?? CGColor(gray:0.16,alpha:1)
@@ -707,9 +707,9 @@ struct ReadingOptions:View {
             }
             VStack(spacing:4) {
                 row("字号",$style.size,14...32,1)
-                row("字重",Binding(get:{ style.weight ?? 2 },set:{ style.weight=$0 }),0...5,1)
+                row("字重",Binding(get:{ style.weight ?? 0 },set:{ style.weight=$0 }),0...5,1)
                 row("行距",$style.spacing,2...18,1)
-                row("段距",Binding(get:{ style.paragraphGap ?? 14 },set:{ style.paragraphGap=$0 }),0...36,1)
+                row("段距",Binding(get:{ style.paragraphGap ?? 11 },set:{ style.paragraphGap=$0 }),0...36,1)
                 row("字距",$style.kern,0...4,0.5)
                 row("边距",$style.margin,14...42,2)
                 row("上边距",$style.marginTop,0...80,2)
