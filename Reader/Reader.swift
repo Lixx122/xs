@@ -88,6 +88,15 @@ struct Reader:View {
     @State private var wallpaper = PageWallpaper()
     @State private var previousPaper = Paper.white
     @State private var hint = ""
+    // 「从屏幕底部上滑可退出阅读」一次性提示（每次启动应用提示一次）
+    @State private var exitToast = false
+    // 横向拖动翻页：方向、沿翻页方向的反向累计位移、上一次手指横坐标；底部上滑退出进度
+    @State private var swipeDir = 0
+    @State private var swipeRev: CGFloat = 0
+    @State private var swipeLastX: CGFloat = 0
+    @State private var exitDrag = false
+    @State private var exitPull: CGFloat = 0
+    private static var exitHintShown = false
     @AppStorage("reader.pinNavigation") private var pinned=false
     @AppStorage("reader.hideStatus") private var hideStatus=false
     @AppStorage("reader.hideFolio") private var hideFolio=false
@@ -169,6 +178,17 @@ struct Reader:View {
             if ready && !rolling && !curling && !controls && panel == nil && error == nil {
                 touchView.transition(.identity)
             }
+            // 页眉左上角返回箭头（14px 图标外扩 9px 不可见点击区，与安卓一致）
+            if ready && !rolling && !controls && panel == nil && !searching && error == nil && !pinned && lift == 0 {
+                GeometryReader { geo in
+                    let m=metrics(geo.size)
+                    Button(action:exitReader) { Color.clear.contentShape(Rectangle()) }
+                        .buttonStyle(.plain)
+                        .frame(width:32,height:32)
+                        .position(x:m.textX+7,y:m.headTop+15)
+                        .accessibilityLabel("返回书架")
+                }.ignoresSafeArea().zIndex(1)
+            }
             // 提示条：出现/消失都带动画（淡入淡出 + 轻微上移）
             ZStack {
                 if !hasRead && !controls && ready {
@@ -178,12 +198,27 @@ struct Reader:View {
                 if !hint.isEmpty {
                     note(hint).id(hint).task { try? await Task.sleep(for:.seconds(1.3)); if !Task.isCancelled { hint = "" } }
                 }
+                if exitToast {
+                    note("从屏幕底部上滑可退出阅读")
+                }
             }.animation(.linear(duration:0.36), value:hasRead)
                 .animation(.linear(duration:0.36), value:hint)
+                .animation(.linear(duration:0.36), value:exitToast)
             if pinned && !controls && ready && lift==0 {
                 VStack { navigation;Spacer() }.zIndex(1)
             }
             menuLayer.zIndex(2)
+            // 底部上滑退出阅读：跟手出现的白色胶囊提示（描边，滑过阈值变蓝）
+            if exitPull > 0 {
+                GeometryReader { geo in
+                    VStack(spacing:0) {
+                        Spacer(minLength:0)
+                        exitHint
+                            .padding(.bottom,18+safeInsets.bottom)
+                            .offset(y:64*(1-exitPull))
+                    }.frame(width:geo.size.width,height:geo.size.height)
+                }.ignoresSafeArea().zIndex(2).allowsHitTesting(false)
+            }
             // 书签红标：贴在屏幕最顶边，纯红小缎带（按截图比例 26×44，距右边 46）
             ribbonLayer.zIndex(3)
             // 右上角「…」弹出的「全文搜索」选项卡片
@@ -219,6 +254,18 @@ struct Reader:View {
         // 又不会让菜单长时间点不动。
         .onChange(of:ready) { _,value in if value { menuLockUntil = Date().addingTimeInterval(0.25) } }
         .onDisappear { library.flushPosition() }
+        // 首次打开书籍（每次启动应用一次）：排版就绪后延迟约 0.85 秒提示「从屏幕底部上滑可退出阅读」
+        .task(id:ready) {
+            guard ready, !Self.exitHintShown else { return }
+            try? await Task.sleep(for:.milliseconds(850))
+            guard !Task.isCancelled, ready, !Self.exitHintShown else { return }
+            Self.exitHintShown = true
+            guard !controls, panel == nil, !searching, error == nil else { return }
+            hasRead = true
+            exitToast = true
+            try? await Task.sleep(for:.seconds(2.5))
+            if !Task.isCancelled { exitToast = false }
+        }
         .onChange(of:style) { old,value in
             if (old.paper == .night) != (value.paper == .night) {
                 UserDefaults.standard.set(value.paper == .night,forKey:"reader.night")
@@ -316,30 +363,65 @@ struct Reader:View {
         .frame(width:m.screen.width,height:m.screen.height)
     }
     // 页眉：跟随每一页一起移动（对齐起点：翻页时页眉跟着纸走，不是钉在屏幕顶上）
+    // 左侧 14px 返回箭头（点击区由上方透明按钮负责）+ 11.5px 当前章节名，左缘 24px 与标题/正文对齐
     @ViewBuilder private func runningHeader(_ chapterIndex:Int)->some View {
         let name=chapters.indices.contains(chapterIndex) ? chapters[chapterIndex].title:book.title
         HStack(spacing:5) {
-            Text("《"+book.title+"》").lineLimit(1)
-            Text("·")
-            Text(name).lineLimit(1).truncationMode(.middle)
+            HeadChevron()
+                .stroke(style.ink.opacity(0.5*0.85),style:StrokeStyle(lineWidth:1.225,lineCap:.round,lineJoin:.round))
+                .frame(width:14,height:14)
+            Text(name).font(.system(size:11.5)).tracking(0.115).lineLimit(1).truncationMode(.tail)
             Spacer(minLength:0)
-        }.font(.system(size:12)).foregroundStyle(style.ink.opacity(0.48))
+        }.foregroundStyle(style.ink.opacity(0.5))
             .frame(maxWidth:.infinity,alignment:.leading)
-            .frame(height:30).padding(.horizontal,6).allowsHitTesting(false)
+            .frame(height:30).allowsHitTesting(false)
     }
-    // 页脚：左侧页码/总页数 + 全书百分比，右侧时间 + 电量；同样跟着纸走
+    // 底部上滑退出的跟手提示胶囊（白底 + 1px 描边 #b9c3cf；夜间深色胶囊 + 浅色描边；滑过阈值变蓝）
+    private var exitHint:some View {
+        let hot=exitPull>=1
+        let night=style.paper == .night
+        let blue=Color(hex:night ? 0x89bbff:0x2368cc)
+        let ink=Color(hex:night ? 0xe2ebe9:0x172231)
+        return HStack(spacing:6) {
+            ExitArrow()
+                .stroke(blue,style:StrokeStyle(lineWidth:18*1.9/24,lineCap:.round,lineJoin:.round))
+                .frame(width:18,height:18)
+            Text(hot ? "松手返回书架":"继续上滑退出阅读")
+                .font(.system(size:13,weight:.medium))
+                .foregroundStyle(hot ? blue:ink)
+                .lineLimit(1)
+        }
+        .padding(.horizontal,16).padding(.vertical,9)
+        .background(Capsule().fill(night ? Color(hex:0x24262a):Color.white))
+        .overlay(Capsule().strokeBorder(night ? Color.white.opacity(0.22):Color(hex:0xb9c3cf),lineWidth:1))
+        .shadow(color:.black.opacity(night ? 0.4:0.15),radius:10,y:6)
+    }
+    // 页脚：左侧 页码/总页数 + 全书百分比（有书签时红 ◆），右侧时间 + 实时电量；同样跟着纸走
+    @ViewBuilder private func folioContent(_ number:Int,_ total:Int,_ pct:Int,_ marked:Bool)->some View {
+        HStack(spacing:0) {
+            HStack(spacing:14) {
+                if marked {
+                    Text("◆").font(.system(size:8.5)).foregroundStyle(Color(hex:0xd9533f)).padding(.trailing,-7)
+                }
+                Text("\(number)/\(total)")
+                Text("\(pct)%")
+            }
+            Spacer(minLength:0)
+            HStack(spacing:8) {
+                Text(Date(),style:.time)
+                #if os(iOS)
+                ReaderBattery(night:style.paper == .night)
+                #endif
+            }
+        }.font(.system(size:12).monospacedDigit()).tracking(0.12)
+            .foregroundStyle(style.ink.opacity(0.5))
+    }
     @ViewBuilder private func folioBar(_ layout:Typesetter,_ number:Int,_ chapterIndex:Int)->some View {
         let count=max(1,layout.ranges.count)
         let frac=(Double(chapterIndex)+Double(number+1)/Double(count))/Double(max(1,chapters.count))
         let pct=Int((min(1,max(0,frac))*100).rounded())
-        HStack {
-            Text("\(number+1) / \(count) 页　\(pct)%")
-            Spacer()
-            Text(Date(),style:.time)
-            #if os(iOS)
-            ReaderBattery()
-            #endif
-        }.font(.system(size:11).monospacedDigit()).foregroundStyle(style.ink.opacity(0.48))
+        let marked=chapterIndex == index && number == page && pageMark != nil
+        folioContent(number+1,count,pct,marked)
     }
     private var paperView:some View {
             GeometryReader { screen in
@@ -370,14 +452,7 @@ struct Reader:View {
                             .frame(width:m.textWidth,height:m.textHeight)
                             .offset(x:m.textX,y:m.textTop)
                         if !hideFolio {
-                            HStack {
-                                Text("\(index+1) / \(chapters.count) 页　\(readPercent)%")
-                                Spacer()
-                                Text(Date(),style:.time)
-                                #if os(iOS)
-                                ReaderBattery()
-                                #endif
-                            }.font(.system(size:11).monospacedDigit()).foregroundStyle(style.ink.opacity(0.48))
+                            folioContent(index+1,chapters.count,readPercent,pageMark != nil)
                                 .frame(width:m.textWidth,height:m.folioHeight)
                                 .offset(x:m.textX,y:m.screen.height-m.footBottom-m.folioHeight)
                         }
@@ -469,43 +544,104 @@ struct Reader:View {
                             if (0.30...0.70).contains(p.x/max(1,g.size.width)) { toggle() }
                             else { turn(bothNext || p.x > g.size.width/2 ? 1:-1) }
                         }
-                        .gesture(DragGesture(minimumDistance:16).onChanged { v in
+                        .gesture(DragGesture(minimumDistance:10).onChanged { v in
                             if coverBusy { return }
                             let d = v.translation
                             let vertical=turnStyle == .vertical
-                            if (abs(d.height)>abs(d.width)) == vertical {
-                                let distance=vertical ? d.height:d.width
+                            if vertical {
+                                guard abs(d.height) >= abs(d.width) else { return }
+                                let distance=d.height
                                 let blocked=(page==0 && distance>0) || (page+1==pages?.ranges.count && distance<0)
-                                // 章节边界：相邻章已经排好版时，直接把那一页跟着手指拖出来（像实体书，
-                                // 下面那页一直在），不用先只微移、松手后再播一段滑入动画。
-                                if !vertical && blocked && turnStyle == .smooth && !reduceMotion && paperSize.width>0,
-                                   let next=crossReady(distance<0 ? 1:-1) {
-                                    aheadToken+=1;ahead=0;aheadFrom=0;aheadSpan=0;dragCarry=0;drag=0
-                                    let w=paperSize.width
-                                    cross=next
-                                    crossOffset=max(-w,min(w,distance))
-                                    lift=0
-                                    return
-                                }
                                 if cross != nil { cross=nil;crossOffset=0 }
-                                // 上一次点击的整页平移还没走完时，直接用「当前已滑出的位移」当起点，
-                                // 手指一按就抓住画面继续跟手拖，不会跳回去。
                                 if ahead != 0 {
                                     dragCarry = -CGFloat(presentedAhead())*max(1,paperSize.width)
                                     aheadToken+=1;ahead=0;aheadFrom=0;aheadSpan=0
                                 }
-                                // 不设橡皮筋阻力：章界处相邻章已排好就整页跟手；还在排版就先保持原位，
-                                // 排好后下一次拖动回调立刻接上（位移连续，不会先走一截再弹）。
-                                let neighbor=blocked && !vertical && turnStyle == .smooth && chapters.indices.contains(index+(distance<0 ? 1:-1))
-                                if !reduceMotion && (turnStyle == .smooth || vertical) {
-                                    drag = neighbor ? dragCarry : dragCarry+distance*(blocked ? 0.17:1)
+                                if !reduceMotion {
+                                    drag = dragCarry+distance*(blocked ? 0.17:1)
                                 }
                                 lift=0
-                            } else if !vertical { lift=min(1,max(0,-d.height/110)) }
+                                return
+                            }
+                            // 底部上滑退出阅读：起点在屏幕下半区（55% 以下）、纵向明显占优
+                            if exitDrag {
+                                exitPull=min(1,max(0,-d.height/92))
+                                return
+                            }
+                            // 横向拖动翻页进行中：继续跟手；同时记录沿翻页方向的反向累计位移
+                            // （左滑变右滑 / 右滑变左滑累计超过 10px，松手就不翻页）
+                            if swipeDir != 0 {
+                                guard turnStyle == .smooth && !reduceMotion else { return }
+                                let curX=v.location.x
+                                let step=(swipeLastX-curX)*CGFloat(swipeDir)
+                                if step<0 { swipeRev += -step }
+                                swipeLastX=curX
+                                paintSwipe(d.width)
+                                return
+                            }
+                            if d.height < 0 && abs(d.height) > abs(d.width)*1.3 && v.startLocation.y > g.size.height*0.55 {
+                                exitDrag=true
+                                exitPull=min(1,max(0,-d.height/92))
+                                lift=0
+                                return
+                            }
+                            if abs(d.width) >= abs(d.height) {
+                                lift=0
+                                if turnStyle == .smooth && !reduceMotion {
+                                    swipeDir = d.width<0 ? 1:-1
+                                    swipeRev=0
+                                    swipeLastX=v.location.x
+                                    paintSwipe(d.width)
+                                }
+                                return
+                            }
+                            // 其余纵向拖动：保留原有的上滑呼出菜单跟手效果
+                            lift=min(1,max(0,-d.height/110))
                         }.onEnded { v in
-                            let d=v.predictedEndTranslation
+                            let actual=v.translation
                             hasRead=true
-                            // 章节边界拖动的收尾：拖出的位移过半或够快就翻到相邻章，否则弹回原页
+                            // 上滑退出：松手时上滑不超过约 78px 则回弹取消
+                            if exitDrag {
+                                exitDrag=false
+                                exitPull=0
+                                if actual.height <= -78 { exitReader() }
+                                return
+                            }
+                            let smooth=turnStyle == .smooth && !reduceMotion
+                            // 平滑翻页：松手即按拖动方向翻页；中途反向累计>10px 或净位移反向/归零则回弹
+                            if smooth && swipeDir != 0 {
+                                let dir=swipeDir
+                                swipeDir=0
+                                let net = -actual.width*CGFloat(dir)
+                                let reversed = net <= 0 || swipeRev > 10
+                                swipeRev=0
+                                if let c=cross, !coverBusy {
+                                    let w=max(1,paperSize.width)
+                                    let commit = !reversed
+                                    let target:CGFloat = commit ? -CGFloat(c.direction)*w:0
+                                    let remain=min(1,abs(target-crossOffset)/w)
+                                    let ms=max(0.08,min(0.6,turnDuration*Double(max(0.05,remain))))
+                                    aheadToken+=1
+                                    let token=aheadToken
+                                    withAnimation(.linear(duration:ms)) { crossOffset=target }
+                                    DispatchQueue.main.asyncAfter(deadline:.now()+ms+0.015) {
+                                        guard token == aheadToken, let done=cross else { return }
+                                        cross=nil;crossOffset=0;drag=0;lift=0
+                                        if commit { jump(done.to,last:done.direction<0) }
+                                    }
+                                    return
+                                }
+                                if reversed {
+                                    let backMs=min(0.9,turnDuration)
+                                    withAnimation(.linear(duration:backMs)) { drag=0;lift=0;dragCarry=0 }
+                                    return
+                                }
+                                if coverSwipe(dir) { lift=0; return }
+                                turn(dir)
+                                return
+                            }
+                            let d=v.predictedEndTranslation
+                            // 章节边界拖动的收尾（非平滑模式的兜底）
                             if let c=cross, !coverBusy {
                                 let w=max(1,paperSize.width)
                                 let travel=abs(crossOffset)/w
@@ -541,6 +677,34 @@ struct Reader:View {
                         .accessibilityHidden(true)
                 }
             }
+    }
+    // 平滑模式横向拖动：页面跟手位移；章节边界相邻页已排好时直接拖出整页（对齐安卓 startCover）
+    private func paintSwipe(_ distance:CGFloat) {
+        guard turnStyle == .smooth, !reduceMotion, paperSize.width>0 else { return }
+        let w=paperSize.width
+        let blocked=(page==0 && distance>0) || (page+1==(pages?.ranges.count ?? 0) && distance<0)
+        if blocked, let next=crossReady(distance<0 ? 1:-1) {
+            if cross == nil {
+                aheadToken+=1;ahead=0;aheadFrom=0;aheadSpan=0;dragCarry=0
+            }
+            drag=0
+            cross=next
+            // 只在翻页方向内推进：中途反向回到起点即停住，不把新页反向拖过头
+            let progress=min(1,max(0,-distance*CGFloat(next.direction)/w))
+            crossOffset = -CGFloat(next.direction)*progress*w
+            return
+        }
+        if cross != nil { cross=nil;crossOffset=0 }
+        // 上一次点击的整页平移还没走完时，直接用「当前已滑出的位移」当起点，
+        // 手指一按就抓住画面继续跟手拖，不会跳回去。
+        if ahead != 0 {
+            dragCarry = -CGFloat(presentedAhead())*max(1,paperSize.width)
+            aheadToken+=1;ahead=0;aheadFrom=0;aheadSpan=0
+        }
+        // 不设橡皮筋阻力：章界处相邻章已排好就整页跟手；还在排版就先保持原位，
+        // 排好后下一次拖动回调立刻接上（位移连续，不会先走一截再弹）。
+        let neighbor=blocked && chapters.indices.contains(index+(distance<0 ? 1:-1))
+        drag = neighbor ? dragCarry : dragCarry+distance*(blocked ? 0.17:1)
     }
     private var navigation:some View {
         HStack(spacing:8) {
@@ -953,24 +1117,33 @@ struct Reader:View {
 
 extension Typography {
     static func load()->Typography {
-        let migrated = UserDefaults.standard.bool(forKey:"reader.qidianLayout")
-        guard let data = UserDefaults.standard.data(forKey:"type"),
-              var result = try? JSONDecoder().decode(Self.self,from:data) else {
-            if !migrated { UserDefaults.standard.set(true,forKey:"reader.qidianLayout") }
-            return Self()
+        let defaults=UserDefaults.standard
+        let migrated=defaults.bool(forKey:"reader.qidianLayout")
+        let layoutV1=defaults.bool(forKey:"reader.refLayoutV1")
+        var result:Typography
+        if let data=defaults.data(forKey:"type"),let saved=try? JSONDecoder().decode(Self.self,from:data) {
+            result=saved
+            // Older settings derived paragraph spacing from the line spacing.
+            if result.paragraphGap==nil { result.paragraphGap=result.spacing+4 }
+            if result.fontSchema == nil {
+                result.font=max(0,result.font-1)
+                result.fontSchema=2
+            }
+            // 一次性的起点式紧凑排版迁移：只收紧字体相关参数，边距、字体、主题保持用户原有设置。
+            if !migrated {
+                result.size=18;result.spacing=5;result.paragraphGap=0;result.kern=0;result.weight=0
+                defaults.set(true,forKey:"reader.qidianLayout")
+            }
+        } else {
+            result=Self()
+            if !migrated { defaults.set(true,forKey:"reader.qidianLayout") }
         }
-        // Older settings derived paragraph spacing from the line spacing.
-        if result.paragraphGap==nil { result.paragraphGap=result.spacing+4 }
-        if result.fontSchema == nil {
-            result.font=max(0,result.font-1)
-            result.fontSchema=2
+        // 参考图一改版：一次性把默认排版对齐 字号20 / 行距4（行高30px）/ 段距14 / 字重2 / 字距0 / 上边距26
+        if !layoutV1 {
+            defaults.set(true,forKey:"reader.refLayoutV1")
+            result.size=20;result.spacing=4;result.paragraphGap=14;result.kern=0;result.weight=2;result.marginTop=26
         }
-        // 一次性的起点式紧凑排版迁移：只收紧字体相关参数，边距、字体、主题保持用户原有设置。
-        if !migrated {
-            result.size=18;result.spacing=5;result.paragraphGap=0;result.kern=0;result.weight=0
-            UserDefaults.standard.set(true,forKey:"reader.qidianLayout")
-            result.save()
-        }
+        if !migrated || !layoutV1 { result.save() }
         return result
     }
     func save() { UserDefaults.standard.set(try? JSONEncoder().encode(self),forKey:"type") }
@@ -992,6 +1165,27 @@ private struct RibbonShape:Shape {
     }
 }
 
+// 页眉返回箭头：14px 图标，按 24 网格绘制（M15 5 L8 12 L15 19），线宽对齐安卓 2.1/24
+private struct HeadChevron:Shape {
+    func path(in rect:CGRect)->Path {
+        func p(_ x:CGFloat,_ y:CGFloat)->CGPoint { CGPoint(x:rect.minX+rect.width*x/24,y:rect.minY+rect.height*y/24) }
+        var path=Path()
+        path.move(to:p(15,5))
+        path.addLine(to:p(8,12))
+        path.addLine(to:p(15,19))
+        return path
+    }
+}
+// 上滑退出提示里的向上箭头：24 网格（M12 19 V5 M6 11 L12 5 L18 11）
+private struct ExitArrow:Shape {
+    func path(in rect:CGRect)->Path {
+        func p(_ x:CGFloat,_ y:CGFloat)->CGPoint { CGPoint(x:rect.minX+rect.width*x/24,y:rect.minY+rect.height*y/24) }
+        var path=Path()
+        path.move(to:p(12,19));path.addLine(to:p(12,5))
+        path.move(to:p(6,11));path.addLine(to:p(12,5));path.addLine(to:p(18,11))
+        return path
+    }
+}
 // 全文搜索页：从右侧整页滑入，逐章搜索并列出命中片段，点结果跳到对应章节与位置
 private struct ReaderSearchHit:Identifiable {
     let id=UUID()
@@ -1149,17 +1343,28 @@ struct ReaderSearch:View {
 
 #if os(iOS)
 private struct ReaderBattery:View {
+    var night=false
     @State private var level:Float = -1
     @State private var wasMonitoring=false
     private func refresh() { level=UIDevice.current.batteryLevel }
+    private var percent:Int {
+        guard level >= 0 else { return 0 }
+        return min(100,max(0,Int((level*100).rounded())))
+    }
     var body:some View {
-        HStack(spacing:4) {
-            if level >= 0 {
-                let percent=Int((level*100).rounded())
-                Image(systemName:"battery.\(min(100,Int((level*4).rounded())*25))percent")
-                Text("\(percent)%")
+        let p=percent
+        // 对齐安卓 .batt：22×11 描边电池 + 右侧 2×4 触点，内部按电量百分比填充；≤20% 变红（#d9533f）
+        let tint=Color(hex:p <= 20 ? 0xd9533f:(night ? 0x7f8a94:0x9a9a9a))
+        Canvas { ctx,_ in
+            ctx.stroke(Path(roundedRect:CGRect(x:0.6,y:0.6,width:21.2,height:9.8),cornerRadius:2.4),with:.color(tint),lineWidth:1.2)
+            ctx.fill(Path(roundedRect:CGRect(x:23,y:3.5,width:2,height:4),cornerRadius:1),with:.color(tint))
+            let fillW=17.2*CGFloat(p)/100
+            if fillW>0 {
+                ctx.fill(Path(roundedRect:CGRect(x:2.4,y:2.4,width:fillW,height:6.2),cornerRadius:1),with:.color(tint))
             }
-        }.accessibilityElement(children:.combine)
+        }.frame(width:25,height:11)
+        .accessibilityElement(children:.ignore)
+        .accessibilityLabel("电量 \(p)%")
         .onAppear {
             wasMonitoring=UIDevice.current.isBatteryMonitoringEnabled
             UIDevice.current.isBatteryMonitoringEnabled=true
