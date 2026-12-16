@@ -1,8 +1,8 @@
-<p align="center"><img src="Reader/Assets.xcassets/AppIcon.appiconset/Icon.png" width="90" alt="见山"></p>
+<p align="center"><img src="Reader/Assets.xcassets/AppIcon.appiconset/Icon.png" width="90" alt="阅读"></p>
 
-# 见山 · Jianshan
+# 阅读
 
-一款为 iPhone 和 Android 手机设计的本地阅读器。翻开一本书，左右滑动翻页，轻点中央调出阅读菜单。书架、进度、书签和阅读统计保存在本机，无需注册。
+一款为 iPhone 和 Android 手机设计的本地离线阅读器。翻开一本书，左右滑动翻页，轻点中央调出阅读菜单。书架、进度、书签和阅读统计保存在本机，无需注册。
 
 <p align="center">
   <img src="docs/shelf.png" width="31%" alt="首次打开的空书架">

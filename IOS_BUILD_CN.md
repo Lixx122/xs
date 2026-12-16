@@ -50,7 +50,7 @@
 4. 免费 Apple ID 签名的应用 7 天后失效，到期用 Sideloadly 重新签一次即可。
 
 ## 四、说明
-- 工程 Bundle ID 已改为 `com.jianshan.folio.mod`，显示名仍为「见山」，版本号 1.0（构建号 30）。
+- 工程 Bundle ID 为 `com.jianshan.yuedu`，显示名为「阅读」，版本号 1.0（构建号 58）。
   若签名时提示 Bundle ID 不可用，可在 `Folio.xcodeproj/project.pbxproj` 里搜索
-  `com.jianshan.folio.mod` 换成其他唯一值（两处），或在 Sideloadly 里修改 Bundle ID。
+  `com.jianshan.yuedu` 换成其他唯一值（两处），或在 Sideloadly 里修改 Bundle ID。
 - 工作流只做编译打包，不涉及 Apple 账号和签名；签名只在你本机用 Sideloadly 完成。

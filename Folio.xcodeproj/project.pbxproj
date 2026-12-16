@@ -204,7 +204,7 @@
 			name = "Debug";
 			buildSettings = {
 				PRODUCT_NAME = "Folio";
-				PRODUCT_BUNDLE_IDENTIFIER = "com.jianshan.folio.mod";
+				PRODUCT_BUNDLE_IDENTIFIER = "com.jianshan.yuedu";
 				CODE_SIGN_STYLE = "Automatic";
 				GENERATE_INFOPLIST_FILE = "YES";
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = "YES";
@@ -214,7 +214,7 @@
 				INFOPLIST_KEY_UILaunchScreen_Generation = "YES";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				TARGETED_DEVICE_FAMILY = "1";
-				CURRENT_PROJECT_VERSION = 57;
+				CURRENT_PROJECT_VERSION = 58;
 				MARKETING_VERSION = "1.0";
 				SWIFT_VERSION = "5.0";
 				ASSETCATALOG_COMPILER_APPICON_NAME = "AppIcon";
@@ -229,7 +229,7 @@
 			name = "Release";
 			buildSettings = {
 				PRODUCT_NAME = "Folio";
-				PRODUCT_BUNDLE_IDENTIFIER = "com.jianshan.folio.mod";
+				PRODUCT_BUNDLE_IDENTIFIER = "com.jianshan.yuedu";
 				CODE_SIGN_STYLE = "Automatic";
 				GENERATE_INFOPLIST_FILE = "YES";
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = "YES";
@@ -239,7 +239,7 @@
 				INFOPLIST_KEY_UILaunchScreen_Generation = "YES";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				TARGETED_DEVICE_FAMILY = "1";
-				CURRENT_PROJECT_VERSION = 57;
+				CURRENT_PROJECT_VERSION = 58;
 				MARKETING_VERSION = "1.0";
 				SWIFT_VERSION = "5.0";
 				ASSETCATALOG_COMPILER_APPICON_NAME = "AppIcon";
