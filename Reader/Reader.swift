@@ -18,6 +18,12 @@ private struct CrossTurn: Equatable {
     let toPage:Int
     let direction:Int
 }
+// 平滑翻页的进度/方向单独放在可观察对象里：拖动时只让覆盖页的叶子视图刷新，
+// 不会每帧把整个 Reader.body（菜单、目录、正文等）重新求值，避免滑动掉帧/卡顿。
+@Observable final class PageTurnState {
+    var dir = 0
+    var u = 0.0
+}
 // 页面几何（对齐安卓 applyHeadFoot + 整屏翻页舞台）：
 // 每一页都是一张铺满整屏的纸，页眉／正文／页脚按各自位置摆在纸面里，翻页时整张纸一起移动。
 struct PageMetrics {
@@ -68,12 +74,11 @@ struct Reader:View {
     @State private var cross:CrossTurn?
     @State private var crossOffset:CGFloat = 0
     // 平滑翻页（整页覆盖平移，对齐安卓 startCover / paintSlide / settleSlide）：
-    // turnDir = 当前覆盖方向（0 静止，+1 向后翻/页面向左移，-1 向前翻/上一页从左侧盖入）；
-    // turnU = 已平移页数（0…|ahead|，始终非负；方向由 turnDir 决定，不再用正负号混算）；
+    // turn.dir = 当前覆盖方向（0 静止，+1 向后翻/页面向左移，-1 向前翻/上一页从左侧盖入）；
+    // turn.u = 已平移页数（0…|ahead|，始终非负；方向由 turn.dir 决定，不再用正负号混算）；
     // ahead = 自动翻页的目标页数（带符号；0 表示当前不是自动翻页，可能在拖动或回弹）。
-    // turnU 由 SwiftUI 状态动画逐帧驱动；拖动时由手指直接改写。
-    @State private var turnDir = 0
-    @State private var turnU = 0.0
+    // turn.u 由 SwiftUI 状态动画逐帧驱动；拖动时由手指直接改写。
+    @State private var turn=PageTurnState()
     @State private var ahead = 0
     @State private var aheadFrom = 0.0     // 仅用于连点续接时估算当前动画进度（页）
     @State private var aheadSpan = 0.0
@@ -524,15 +529,23 @@ struct Reader:View {
         let vertical=turnStyle == .vertical
         // 整屏纸张：页与页首尾相接，翻动过程中不会露出缝隙。
         let stride=vertical ? m.screen.height+12 : m.screen.width
-        // 传送带：只渲染当前可见页与已排队目标页之间的窗口，连点也不会多出整章的视图。
-        let lo=max(0,min(page+min(0,ahead)-1,layout.ranges.count-1))
-        let hi=min(layout.ranges.count,max(lo+1,page+max(0,ahead)+2))
+        // 渲染窗口：平滑覆盖模式静止就预挂当前页±2（连点前两页不新建 Canvas/纹理，避免点击卡顿），
+        // 连点超过两页再按 ahead 扩展；单次点击不再多插入一页。
+        let lo:Int,hi:Int
+        if smoothTurn {
+            lo=max(0,min(page-2,page+min(0,ahead),layout.ranges.count-1))
+            hi=min(layout.ranges.count,max(page+3,page+max(0,ahead)+1))
+        } else {
+            lo=max(0,min(page-1,page+min(0,ahead),layout.ranges.count-1))
+            hi=min(layout.ranges.count,max(page+2,page+max(0,ahead)+1))
+        }
         return ForEach(lo..<hi,id:\.self) { number in
             if smoothTurn {
-                pageSheet(layout,number,m)
-                    .modifier(CoverPageMotion(u:coverU,dir:coverDir,number:number,page:page,stride:stride,night:style.paper == .night))
-                    .zIndex(coverZ(number))
-                    .accessibilityHidden(number != page)
+                CoverPage(turn:turn,number:number,page:page,stride:stride,night:style.paper == .night) {
+                    pageSheet(layout,number,m).drawingGroup(opaque:true)
+                }
+                .zIndex(coverZ(number))
+                .accessibilityHidden(number != page)
             } else {
                 pageSheet(layout,number,m)
                     .offset(x:vertical ? 0:CGFloat(number-page)*stride+drag,
@@ -542,8 +555,6 @@ struct Reader:View {
         }
     }
     private var smoothTurn:Bool { turnStyle == .smooth && !reduceMotion }
-    private var coverDir:Int { turnDir }
-    private var coverU:Double { max(0,turnU) }
     // 层级（平滑模式始终生效）：前面的页在越上层（向前翻时上一页从左侧盖入），
     // 当前页居中，后面的页在越下层（向后翻时当前页移走、下面那页原地露出）。
     private func coverZ(_ number:Int)->Double {
@@ -561,7 +572,7 @@ struct Reader:View {
                             if (0.28...0.72).contains(p.x/max(1,g.size.width)) { toggle() }
                             else {
                                 // 回弹动画进行中忽略轻点翻页；自动翻页中允许连点续接
-                                if smoothTurn && turnDir != 0 && ahead == 0 { return }
+                                if smoothTurn && turn.dir != 0 && ahead == 0 { return }
                                 turn(bothNext || p.x > g.size.width/2 ? 1:-1)
                             }
                         }
@@ -574,7 +585,7 @@ struct Reader:View {
                                 let distance=d.height
                                 let blocked=(page==0 && distance>0) || (page+1==pages?.ranges.count && distance<0)
                                 if cross != nil { cross=nil;crossOffset=0 }
-                                if turnDir != 0 || ahead != 0 { resetCoverImmediate() }
+                                if turn.dir != 0 || ahead != 0 { resetCoverImmediate() }
                                 if !reduceMotion {
                                     drag = distance*(blocked ? 0.17:1)
                                 }
@@ -595,7 +606,7 @@ struct Reader:View {
                             // （左滑变右滑 / 右滑变左滑累计超过 10px，松手就不翻页）
                             if swipeDragging {
                                 let curX=v.location.x
-                                let step=(swipeLastX-curX)*CGFloat(turnDir)
+                                let step=(swipeLastX-curX)*CGFloat(turn.dir)
                                 if step<0 { swipeRev += -step }
                                 swipeLastX=curX
                                 updateSwipe(d.width)
@@ -611,13 +622,13 @@ struct Reader:View {
                                 lift=0
                                 if smoothTurn && paperSize.width > 0 {
                                     // 正在翻页/回弹动画中：本次横向拖动不打断（等动画播完）；轻点仍可连点续翻
-                                    guard turnDir == 0, ahead == 0 else { return }
+                                    guard turn.dir == 0, ahead == 0 else { return }
                                     let dir=d.width<0 ? 1:-1
                                     swipeDragging=true
                                     swipeRev=0
                                     swipeLastX=v.location.x
-                                    turnDir=dir
-                                    turnU=0
+                                    turn.dir=dir
+                                    turn.u=0
                                     updateSwipe(d.width)
                                 }
                                 return
@@ -654,7 +665,7 @@ struct Reader:View {
                             // 平滑翻页：松手即按拖动方向翻页；中途反向累计>10px 或净位移反向/归零则回弹
                             if smooth && swipeDragging {
                                 swipeDragging=false
-                                let dir=turnDir
+                                let dir=turn.dir
                                 let net = -actual.width*CGFloat(dir)
                                 let reversed = net <= 0 || swipeRev > 10
                                 swipeRev=0
@@ -664,7 +675,7 @@ struct Reader:View {
                                     let target:CGFloat = commit ? -CGFloat(c.direction)*w:0
                                     // 已经拖到目标位置（或反向时本来就在起点）：无需动画，直接收尾
                                     if abs(target-crossOffset) < 0.5 {
-                                        cross=nil;crossOffset=0;turnDir=0;turnU=0;ahead=0;aheadFrom=0;aheadSpan=0;lift=0
+                                        cross=nil;crossOffset=0;turn.dir=0;turn.u=0;ahead=0;aheadFrom=0;aheadSpan=0;lift=0
                                         if commit { jump(c.to,last:c.direction<0) }
                                         return
                                     }
@@ -675,7 +686,7 @@ struct Reader:View {
                                     withAnimation(.linear(duration:ms), completionCriteria:.removed) { crossOffset=target } completion: {
                                         DispatchQueue.main.async {
                                             guard token == aheadToken, let done=cross else { return }
-                                            cross=nil;crossOffset=0;turnDir=0;turnU=0;ahead=0;aheadFrom=0;aheadSpan=0;lift=0
+                                            cross=nil;crossOffset=0;turn.dir=0;turn.u=0;ahead=0;aheadFrom=0;aheadSpan=0;lift=0
                                             if commit { jump(done.to,last:done.direction<0) }
                                         }
                                     }
@@ -705,7 +716,7 @@ struct Reader:View {
                                 else if actual.height > 88 && v.startLocation.y <= g.size.height*0.32 { exitReader() }
                             } else if abs(d.width)>44 {
                                 // 进行中的整页平移不被打断（上面的 smooth 分支已处理完正常拖动）
-                                if smooth && turnDir != 0 { return }
+                                if smooth && turn.dir != 0 { return }
                                 turn(d.width<0 ? 1:-1)
                             }
                             let backMs = reduceMotion || turnStyle == .instant ? 0.0 : min(0.9,turnDuration)
@@ -718,9 +729,9 @@ struct Reader:View {
     // 平滑模式横向拖动（对齐安卓 paintSlide）：页面跟手位移 = 手指沿翻页方向的位移 / 屏宽。
     // 章节边界相邻章已排好时直接拖出相邻章整页；未排好保持原位；书首/书末小幅橡皮筋。
     private func updateSwipe(_ distance:CGFloat) {
-        guard smoothTurn, paperSize.width>0, turnDir != 0 else { return }
+        guard smoothTurn, paperSize.width>0, turn.dir != 0 else { return }
         let w=paperSize.width
-        let dir=turnDir
+        let dir=turn.dir
         let blocked=(page==0 && dir<0) || (page+1==(pages?.ranges.count ?? 0) && dir>0)
         if blocked, let next=crossReady(dir) {
             if cross == nil {
@@ -730,19 +741,19 @@ struct Reader:View {
             // 只在翻页方向内推进：中途反向回到起点即停住，不把新页反向拖过头
             let progress=min(1,max(0,-distance*CGFloat(dir)/w))
             crossOffset = -CGFloat(dir)*progress*w
-            turnU=0
+            turn.u=0
             return
         }
         if cross != nil { cross=nil;crossOffset=0 }
         let neighbor=blocked && chapters.indices.contains(index+dir)
         if blocked && neighbor {
             // 相邻章还在排版：先保持原位，排好后下一次拖动回调会直接接上（位移连续）
-            turnU=0
+            turn.u=0
             return
         }
         // 不设橡皮筋阻力：整页跟随手指；书首/书末只允许很小的位移
         let raw = -distance*CGFloat(dir)/w
-        turnU = Double(min(1,max(0, blocked ? raw*0.17:raw)))
+        turn.u = Double(min(1,max(0, blocked ? raw*0.17:raw)))
     }
     private var navigation:some View {
         HStack(spacing:8) {
@@ -1043,7 +1054,7 @@ struct Reader:View {
     func jump(_ dest:Int,last:Bool = false,offset:Int=0) {
         guard chapters.indices.contains(dest) else { return }
         cross=nil;crossOffset=0;drag=0;coverBusy=false
-        aheadToken+=1;ahead=0;turnDir=0;turnU=0;aheadFrom=0;aheadSpan=0;swipeDragging=false;swipeRev=0
+        aheadToken+=1;ahead=0;turn.dir=0;turn.u=0;aheadFrom=0;aheadSpan=0;swipeDragging=false;swipeRev=0
         anchor=last ? Int.max:offset
         index=dest;error=nil;request+=1
         page=pages?.page(for:anchor) ?? 0
@@ -1056,7 +1067,7 @@ struct Reader:View {
         #endif
     }
     // 当前这段自动翻页「已经滑到第几页」的估计值：只用于同向连点续接时估算剩余距离（保持匀速）；
-    // 画面位移本身由 turnU 的 SwiftUI 状态动画逐帧驱动（见 CoverPageMotion）。
+    // 画面位移本身由 turn.u 的 SwiftUI 状态动画逐帧驱动（见 CoverPageMotion）。
     private func presentedAhead()->Double {
         guard aheadSpan > 0.001 else { return Double(abs(ahead)) }
         let k=min(1,max(0,Date().timeIntervalSince(aheadAt)/aheadSpan))
@@ -1075,10 +1086,10 @@ struct Reader:View {
     private func coverSwipe(_ delta:Int)->Bool {
         guard smoothTurn, paperSize.width>0, let pages else { return false }
         let dir=delta
-        // 1) 拖动手势松手：turnU 就是手指当前进度，方向锁定在 turnDir，从当前进度线性补完到 1
-        if turnDir == dir, ahead == 0, turnU > 0.0001 {
+        // 1) 拖动手势松手：turn.u 就是手指当前进度，方向锁定在 turn.dir，从当前进度线性补完到 1
+        if turn.dir == dir, ahead == 0, turn.u > 0.0001 {
             guard pages.ranges.indices.contains(page+dir) else { return false }
-            return startCoverCommit(dir,p0:min(1,turnU))
+            return startCoverCommit(dir,p0:min(1,turn.u))
         }
         // 2) 已有自动翻页（连点）：同向续接；反向则先把当前翻页落地，再从新页起翻
         if ahead != 0 {
@@ -1091,9 +1102,9 @@ struct Reader:View {
                 aheadFrom=cur;aheadAt=Date();aheadSpan=span;ahead=next
                 aheadToken+=1
                 let token=aheadToken
-                // 不重置 turnU：SwiftUI 从当前呈现进度直接续接到新目标，保持整页匀速
+                // 不重置 turn.u：SwiftUI 从当前呈现进度直接续接到新目标，保持整页匀速
                 withAnimation(.linear(duration:span), completionCriteria:.removed) {
-                    turnU=Double(abs(next))
+                    turn.u=Double(abs(next))
                 } completion: {
                     DispatchQueue.main.async { finishCover(token) }
                 }
@@ -1101,7 +1112,7 @@ struct Reader:View {
             }
             // 反向点击：先无动画落地到目标页，再从新页起翻（对齐安卓 finishSlide 后重新 startCover）
             finishCoverNow()
-        } else if turnDir != 0 || turnU != 0 {
+        } else if turn.dir != 0 || turn.u != 0 {
             // 理论上只在回弹动画中：直接复位，避免覆盖层残留
             resetCoverImmediate()
         }
@@ -1113,7 +1124,7 @@ struct Reader:View {
     private func startCoverCommit(_ dir:Int,p0:Double)->Bool {
         // 已经拖到整页：没有剩余位移可动画，直接落地（值不变时 SwiftUI 不会触发完成回调）
         if 1-p0 <= 0.001 {
-            ahead=dir;turnDir=dir;turnU=1
+            ahead=dir;turn.dir=dir;turn.u=1
             aheadToken+=1
             finishCover(aheadToken)
             return true
@@ -1123,21 +1134,21 @@ struct Reader:View {
         aheadFrom=p0
         aheadAt=Date()
         aheadSpan=span
-        turnDir=dir
-        turnU=p0
+        turn.dir=dir
+        turn.u=p0
         aheadToken+=1
         let token=aheadToken
         withAnimation(.linear(duration:span), completionCriteria:.removed) {
-            turnU=1
+            turn.u=1
         } completion: {
             DispatchQueue.main.async { finishCover(token) }
         }
         return true
     }
-    // 松手反向/书首书末：从当前进度线性回弹到 0；期间保持 turnDir 直到动画结束，
+    // 松手反向/书首书末：从当前进度线性回弹到 0；期间保持 turn.dir 直到动画结束，
     // 否则 coverActive 立刻变 false 会瞬间弹回原位（之前「乱跳」的原因之一）。
     private func settleCoverBack() {
-        let u=max(0,min(1,turnU))
+        let u=max(0,min(1,turn.u))
         if u <= 0.001 {
             resetCoverImmediate()
             return
@@ -1149,13 +1160,13 @@ struct Reader:View {
         aheadToken+=1
         let token=aheadToken
         withAnimation(.linear(duration:span), completionCriteria:.removed) {
-            turnU=0
+            turn.u=0
         } completion: {
             DispatchQueue.main.async {
                 guard token == aheadToken else { return }
                 var t=Transaction(); t.disablesAnimations=true
                 withTransaction(t) {
-                    turnU=0;turnDir=0;ahead=0;aheadFrom=0;aheadSpan=0;lift=0
+                    turn.u=0;turn.dir=0;ahead=0;aheadFrom=0;aheadSpan=0;lift=0
                 }
             }
         }
@@ -1167,7 +1178,7 @@ struct Reader:View {
             let dest=page+ahead
             var t=Transaction(); t.disablesAnimations=true
             withTransaction(t) {
-                ahead=0;turnDir=0;turnU=0;aheadFrom=0;aheadSpan=0
+                ahead=0;turn.dir=0;turn.u=0;aheadFrom=0;aheadSpan=0
                 setPage(dest)
             }
         } else {
@@ -1184,7 +1195,7 @@ struct Reader:View {
         let dest=page+ahead
         var t=Transaction(); t.disablesAnimations=true
         withTransaction(t) {
-            ahead=0;turnDir=0;turnU=0;aheadFrom=0;aheadSpan=0
+            ahead=0;turn.dir=0;turn.u=0;aheadFrom=0;aheadSpan=0
             setPage(dest)
         }
     }
@@ -1193,7 +1204,7 @@ struct Reader:View {
         aheadToken+=1
         var t=Transaction(); t.disablesAnimations=true
         withTransaction(t) {
-            ahead=0;turnDir=0;turnU=0;aheadFrom=0;aheadSpan=0;lift=0
+            ahead=0;turn.dir=0;turn.u=0;aheadFrom=0;aheadSpan=0;lift=0
         }
     }
     // 相邻章是否已经排好版：排好了就能在拖动时直接把它那一页拖出来（和实体书一样，下面那页一直在）。
@@ -1244,8 +1255,8 @@ struct Reader:View {
     }
     func setPage(_ dest:Int) {
         guard let pages, pages.ranges.indices.contains(dest) else { return }
-        if ahead != 0 || turnDir != 0 {
-            aheadToken+=1; ahead=0; turnDir=0; turnU=0; aheadFrom=0; aheadSpan=0; drag=0
+        if ahead != 0 || turn.dir != 0 {
+            aheadToken+=1; ahead=0; turn.dir=0; turn.u=0; aheadFrom=0; aheadSpan=0; drag=0
         }
         page = dest
         anchor = pages.ranges[page].location
@@ -1402,6 +1413,24 @@ private struct ExitArrow:Shape {
         path.move(to:p(12,19));path.addLine(to:p(12,5))
         path.move(to:p(6,11));path.addLine(to:p(12,5));path.addLine(to:p(18,11))
         return path
+    }
+}
+// 单张纸（平滑覆盖翻页用）：只有这一层读取 turn.u / turn.dir。
+// 拖动时 turn.u 逐帧变化只刷新 CoverPage 与其下方的 Animatable 修饰器，不会让整个 Reader.body 重算；
+// 静态纸面先 drawingGroup 成纹理，移动时只平移同位图，滑动更跟手、少掉帧。
+private struct CoverPage<Content:View>:View {
+    let turn:PageTurnState
+    let number:Int
+    let page:Int
+    let stride:CGFloat
+    let night:Bool
+    let content:Content
+    init(turn:PageTurnState,number:Int,page:Int,stride:CGFloat,night:Bool,@ViewBuilder content:()->Content) {
+        self.turn=turn;self.number=number;self.page=page;self.stride=stride;self.night=night;self.content=content()
+    }
+    var body:some View {
+        content
+            .modifier(CoverPageMotion(u:max(0,turn.u),dir:turn.dir,number:number,page:page,stride:stride,night:night))
     }
 }
 // 平滑翻页：整页覆盖平移 + 移动页右缘阴影（对齐安卓 startCover / paintSlide / settleSlide）。
@@ -1792,9 +1821,7 @@ struct ReaderContents:View {
     private func tabButton(_ saved:Bool,_ title:String)->some View {
         let on=bookmarks==saved
         return Button {
-            guard bookmarks != saved else { return }
-            railActive=false
-            withAnimation(.timingCurve(0.42,0,0.58,1,duration:0.52)) { bookmarks=saved }
+            switchPane(to:saved)
         } label:{
             Text(title).font(.system(size:17,weight:.semibold))
                 .foregroundStyle(on ? fg:sub)
@@ -1809,6 +1836,151 @@ struct ReaderContents:View {
         }.buttonStyle(.plain)
             .animation(.timingCurve(0.3,0,0.2,1,duration:0.28),value:on)
             .accessibilityAddTraits(on ? .isSelected:[])
+    }
+    // 点页签切换（对齐安卓 toc(saved, instant=false)）：目录→书签新页从右盖入，书签→目录当前页向右滑出，
+    // 都是 0.52s cubic-bezier(.42,0,.58,1)，目标页标签下划线立即切换，内容原地滑动不再整页重进。
+    private func switchPane(to saved:Bool) {
+        guard bookmarks != saved, dragMode == 0, !paneAnimating, !exitAnimating, exitDrag == 0 else { return }
+        railActive=false
+        let target=saved ? 1.0:0.0
+        bookmarks=saved
+        dragSeq += 1
+        let token=dragSeq
+        paneAnimating=true
+        if abs(pane-target) < 0.0005 {
+            pane=target
+            paneAnimating=false
+            return
+        }
+        withAnimation(.timingCurve(0.42,0,0.58,1,duration:0.52), completionCriteria:.removed) {
+            pane=target
+        } completion: {
+            DispatchQueue.main.async {
+                guard token == dragSeq else { return }
+                pane=target
+                paneAnimating=false
+            }
+        }
+    }
+    // 列表区横向跟手手势：覆盖式切页签 + 目录页左边缘右滑退出目录（对齐安卓 toc 拖动阈值/动画）
+    private func contentGesture(width W:CGFloat)->some Gesture {
+        DragGesture(minimumDistance:9,coordinateSpace:.local)
+            .onChanged { v in contentDragChanged(v,width:W) }
+            .onEnded { v in contentDragEnded(v,width:W) }
+    }
+    private func contentDragChanged(_ v:DragGesture.Value,width W:CGFloat) {
+        let dx=v.translation.width
+        let dy=v.translation.height
+        if dragMode == 0 {
+            if abs(dx) < 9 && abs(dy) < 9 { return }
+            guard abs(dx) > abs(dy)*1.25 else { dragMode=5; return } // 纵向交给列表滚动
+            if paneAnimating || exitAnimating { dragMode=4; return }
+            if bookmarks {
+                guard dx > 0 else { dragMode=4; return }
+                dragMode=2
+                paneFrom=pane
+            } else if dx < 0 {
+                guard v.startLocation.x <= W-38 else { dragMode=4; return } // 右侧定位条不抢手势
+                dragMode=1
+                paneFrom=pane
+                bookmarkResetTick += 1
+            } else if v.startLocation.x <= 26 && pane == 0 {
+                dragMode=3
+            } else {
+                dragMode=4
+                return
+            }
+            dragLastX=v.startLocation.x
+            dragLastAt=Date()
+            dragVX=0
+        }
+        guard dragMode == 1 || dragMode == 2 || dragMode == 3 else { return }
+        let now=Date()
+        let dt=now.timeIntervalSince(dragLastAt)
+        if dt > 0.001 {
+            let sample=(v.location.x-dragLastX)/CGFloat(dt)
+            dragVX = dragVX*0.5 + sample*0.5
+        }
+        dragLastX=v.location.x
+        dragLastAt=now
+        let Wd=max(1,W)
+        switch dragMode {
+        case 1:
+            pane=min(1,max(0,paneFrom+Double(-dx/Wd)))
+        case 2:
+            pane=min(1,max(0,paneFrom-Double(dx/Wd)))
+        default:
+            exitDrag=Double(min(1,max(0,dx/Wd)))
+        }
+    }
+    private func contentDragEnded(_ v:DragGesture.Value,width W:CGFloat) {
+        let mode=dragMode
+        dragMode=0
+        guard mode == 1 || mode == 2 || mode == 3 else { dragVX=0; return }
+        let dist=abs(v.translation.width)
+        let vel=dragVX
+        dragVX=0
+        dragSeq += 1
+        let token=dragSeq
+        if mode == 3 {
+            let p=min(1,max(0,exitDrag))
+            let commit = p > 0.34 || (vel > 420 && dist > 26)
+            exitAnimating=true
+            if commit {
+                // 安卓 tocOut：0.36s linear 整页向右滑出
+                let dur=max(0.08,0.36*(1-p))
+                withAnimation(.linear(duration:dur), completionCriteria:.removed) {
+                    exitDrag=1
+                } completion: {
+                    DispatchQueue.main.async {
+                        guard token == dragSeq else { return }
+                        exitAnimating=false
+                        close()
+                    }
+                }
+            } else {
+                withAnimation(.timingCurve(0.3,0,0.2,1,duration:0.2), completionCriteria:.removed) {
+                    exitDrag=0
+                } completion: {
+                    DispatchQueue.main.async {
+                        guard token == dragSeq else { return }
+                        exitDrag=0
+                        exitAnimating=false
+                    }
+                }
+            }
+            return
+        }
+        let p=min(1,max(0,mode == 1 ? pane:1-pane))
+        let commit = p > 0.34 || (mode == 1 ? (vel < -420 && dist > 26):(vel > 420 && dist > 26))
+        let toBookmarks = commit ? (mode == 1):bookmarks
+        let target:Double = toBookmarks ? 1:0
+        paneAnimating=true
+        if commit {
+            // 安卓 tocDragEnd：提交时长 240ms*(1-p)，最低 110ms，曲线 cubic-bezier(.32,0,.2,1)
+            let dur=min(0.3,max(0.11,0.24*(1-p)))
+            withAnimation(.timingCurve(0.32,0,0.2,1,duration:dur), completionCriteria:.removed) {
+                pane=target
+            } completion: {
+                DispatchQueue.main.async {
+                    guard token == dragSeq else { return }
+                    pane=target
+                    bookmarks=toBookmarks
+                    paneAnimating=false
+                }
+            }
+        } else {
+            let rest=bookmarks ? 1.0:0.0
+            withAnimation(.timingCurve(0.3,0,0.2,1,duration:0.2), completionCriteria:.removed) {
+                pane=rest
+            } completion: {
+                DispatchQueue.main.async {
+                    guard token == dragSeq else { return }
+                    pane=rest
+                    paneAnimating=false
+                }
+            }
+        }
     }
     // 目录页（对齐安卓 tocItems(false)）：书名作者块随内容滚动；章节名 17px 半粗，当前章红色，含书签加「· 已书签」
     private func directoryPane(width:CGFloat)->some View {
@@ -1896,6 +2068,10 @@ struct ReaderContents:View {
             }
             .onChange(of:bookmarks) { _,_ in
                 guard bookmarks,!marks.isEmpty else { return }
+                DispatchQueue.main.async { proxy.scrollTo(0,anchor:.top) }
+            }
+            .onChange(of:bookmarkResetTick) { _,_ in
+                guard !marks.isEmpty else { return }
                 DispatchQueue.main.async { proxy.scrollTo(0,anchor:.top) }
             }
             .onChange(of:bottomTick) { _,_ in
