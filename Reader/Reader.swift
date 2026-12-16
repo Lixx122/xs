@@ -363,7 +363,10 @@ struct Reader:View {
     // 一整张纸：纸张底色铺满整屏，页眉／正文／页脚摆在纸面里。
     // 翻页时整张纸一起移动，页眉页脚跟着纸走，不会两页叠在一起。
     @ViewBuilder private func pageSheet(_ layout:Typesetter,_ number:Int,_ m:PageMetrics,chapter:Int?=nil,chrome:Bool=false)->some View {
-        let sheet=style.background.opacity(wallpaper.enabled ? 0:1)
+        // 每张纸自带完整底色（含图片背景）：平滑翻页时多页会叠放在一起做整页覆盖，
+        // 若纸张透明（以前图片背景时靠整屏背景透出），下面那页的文字会透上来重影；
+        // 这样也正好对齐安卓 coverFace 每层自带底色/背景图。
+        let sheet=ReadingBackground(style:style,wallpaper:wallpaper)
         let at=chapter ?? index
         ZStack(alignment:.topLeading) {
             sheet
