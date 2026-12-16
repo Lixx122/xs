@@ -97,6 +97,10 @@ struct Reader:View {
     @State private var swipeLastX: CGFloat = 0
     @State private var exitDrag = false
     @State private var exitPull: CGFloat = 0
+    // 正文向下拖动添加/移除书签（对齐安卓 axis='pull'）：下拉进度与是否正在下拉；目录/书签整页开关
+    @State private var pullDrag = false
+    @State private var pullMark: CGFloat = 0
+    @State private var contentsOpen = false
     private static var exitHintShown = false
     @AppStorage("reader.pinNavigation") private var pinned=false
     @AppStorage("reader.hideStatus") private var hideStatus=false
@@ -109,7 +113,7 @@ struct Reader:View {
     private var turnDuration:Double { min(2,max(0.12,slideMs/1000)) }
     @AppStorage("readHint") private var hasRead = false
     private enum Panel:String,Identifiable {
-        case toc, settings, details
+        case settings, details
         var id:String { rawValue }
     }
     init(book:Book,showingMenu:Bool=false,night:Bool?=nil) {
@@ -193,7 +197,7 @@ struct Reader:View {
             // 提示条：出现/消失都带动画（淡入淡出 + 轻微上移）
             ZStack {
                 if !hasRead && !controls && ready {
-                    note(turnStyle == .vertical ? "上下连续滚动，轻点中间打开菜单":"左右滑动翻页，上滑打开菜单")
+                    note(turnStyle == .vertical ? "上下滚动，轻点中央打开菜单":"左右滑动翻页，轻点中央打开菜单")
                         .task { try? await Task.sleep(for:.seconds(3)); if !Task.isCancelled { hasRead = true } }
                 }
                 if !hint.isEmpty {
@@ -220,32 +224,55 @@ struct Reader:View {
                     }.frame(width:geo.size.width,height:geo.size.height)
                 }.ignoresSafeArea().zIndex(2).allowsHitTesting(false)
             }
+            // 正文向下拖动添加/移除书签：顶部跟手出现的白色胶囊提示（对齐安卓 #pullMark）
+            if pullMark > 0 {
+                GeometryReader { geo in
+                    VStack(spacing:0) {
+                        pullHint
+                            .padding(.top,safeInsets.top+4)
+                            .offset(y:-64+76*pullMark)
+                        Spacer(minLength:0)
+                    }.frame(width:geo.size.width,height:geo.size.height)
+                }.ignoresSafeArea().zIndex(2).allowsHitTesting(false)
+            }
             // 书签红标：贴在屏幕最顶边，纯红小缎带（按截图比例 26×44，距右边 46）
             ribbonLayer.zIndex(3)
             // 右上角「…」弹出的「全文搜索」小卡片（对齐安卓 .morePop：212px 白卡片 + 小尖角）
             if moreOpen && controls && !searching {
                 morePopup.transition(.opacity.combined(with:.offset(y:-10))).zIndex(5)
             }
-            // 全文搜索页：整页从右侧滑入
+            // 全文搜索页：整页从右侧滑入（安卓 0.4s linear 进、0.36s linear 出）
             if searching {
                 ReaderSearch(chapters:chapters,fixed:fixed,night:style.paper == .night,close:{
-                    withAnimation(.timingCurve(0.32,0,0.2,1,duration:0.44)) { searching=false }
+                    withAnimation(.linear(duration:0.36)) { searching=false }
                 },choose:{ chapter,offset in
                     jump(chapter,offset:offset)
-                    withAnimation(.timingCurve(0.32,0,0.2,1,duration:0.44)) { searching=false; controls=false }
+                    withAnimation(.linear(duration:0.36)) { searching=false; controls=false }
                 })
                     .zIndex(6)
+                    .transition(.move(edge:.trailing))
+            }
+            // 目录 / 书签页：整页从右侧滑入（安卓 tocSheet：0.4s linear 进、0.36s linear 出）
+            if contentsOpen {
+                ReaderContents(book:book,chapters:chapters,current:index,marks:marks,safeTop:safeInsets.top,safeBottom:safeInsets.bottom,close:{
+                    withAnimation(.linear(duration:0.36)) { contentsOpen=false }
+                },choose:{ n,offset in
+                    jump(n,offset:offset)
+                    withAnimation(.linear(duration:0.36)) { contentsOpen=false }
+                    controls=false
+                },remove:removeMark)
+                    .zIndex(8)
                     .transition(.move(edge:.trailing))
             }
         }.foregroundStyle(style.ink).buttonStyle(.plain).tint(.accentInk)
         #if os(iOS)
         // 状态栏：开启「隐藏系统状态栏」时只在正文静读隐藏，呼出菜单/目录/设置/搜索时显示
-        .statusBarHidden(hideStatus && !controls && panel == nil && !searching)
+        .statusBarHidden(hideStatus && !controls && panel == nil && !searching && !contentsOpen)
         // 进入阅读界面时隐藏底部 Home 手势指示条（离开阅读页自动恢复）
         .persistentSystemOverlays(.hidden)
         .modifier(VolumePaging(enabled:volume && scenePhase == .active && !controls && panel==nil && ready && error==nil,turn:turn))
         #endif
-        .modifier(ReadingMeter(book:book,visible:ready && !controls && panel == nil && error == nil,event:index*100000+page))
+        .modifier(ReadingMeter(book:book,visible:ready && !controls && panel == nil && !contentsOpen && error == nil,event:index*100000+page))
         .preferredColorScheme(style.paper == .night ? .dark:.light)
         .onChange(of:scenePhase) { _,phase in if phase != .active { syncScroll();library.flushPosition() } }
         // 章节切换排版完成后，菜单锁再留 0.25 秒就放开：既能挡住切换瞬间的误触，
@@ -294,12 +321,6 @@ struct Reader:View {
                     #if os(macOS)
                     .frame(width:375,height:540)
                     #endif
-            case .toc:
-                ReaderContents(book:book,chapters:chapters,current:index,marks:marks,close:{ self.panel=nil },choose:{ n,offset in
-                    jump(n,offset:offset)
-                    self.panel=nil
-                    controls=false
-                },remove:removeMark)
             }
         }
     }
@@ -393,6 +414,22 @@ struct Reader:View {
         .background(Capsule().fill(night ? Color(hex:0x24262a):Color.white))
         .overlay(Capsule().strokeBorder(night ? Color.white.opacity(0.22):Color(hex:0xb9c3cf),lineWidth:1))
         .shadow(color:.black.opacity(night ? 0.4:0.15),radius:10,y:6)
+    }
+    // 正文向下拖动添加/移除书签的跟手提示（对齐安卓 #pullMark：白底胶囊 + 红色书签图标，到阈值文字变红）
+    private var pullHint:some View {
+        let marked=pageMark != nil
+        let hot=pullMark >= 1
+        let night=style.paper == .night
+        let red=Color(hex:0xd9533f)
+        let fg=night ? Color(hex:0xe2ebe9):Color(hex:0x172231)
+        let text=marked ? (hot ? "松手移除书签":"向下拖动移除书签"):(hot ? "松手添加书签":"向下拖动添加书签")
+        return HStack(spacing:6) {
+            Image(systemName:"bookmark").font(.system(size:16,weight:.medium)).foregroundStyle(red)
+            Text(text).font(.system(size:13,weight:.medium)).foregroundStyle(hot ? red:fg).lineLimit(1)
+        }
+        .padding(.horizontal,16).padding(.vertical,9)
+        .background(night ? Color(hex:0x1b252b):Color.white,in:Capsule())
+        .shadow(color:Color(hex:0x12233c).opacity(night ? 0.35:0.15),radius:10,y:6)
     }
     // 页脚：左侧 页码/总页数 + 全书百分比（有书签时红 ◆），右侧时间 + 实时电量；同样跟着纸走
     @ViewBuilder private func folioContent(_ number:Int,_ total:Int,_ pct:Int,_ marked:Bool)->some View {
@@ -548,7 +585,7 @@ struct Reader:View {
                     Color.clear.contentShape(Rectangle())
                         .onTapGesture { p in
                             hasRead = true
-                            if (0.30...0.70).contains(p.x/max(1,g.size.width)) { toggle() }
+                            if (0.28...0.72).contains(p.x/max(1,g.size.width)) { toggle() }
                             else { turn(bothNext || p.x > g.size.width/2 ? 1:-1) }
                         }
                         .gesture(DragGesture(minimumDistance:10).onChanged { v in
@@ -575,6 +612,11 @@ struct Reader:View {
                             // 底部上滑退出阅读：起点在屏幕下半区（55% 以下）、纵向明显占优
                             if exitDrag {
                                 exitPull=min(1,max(0,-d.height/92))
+                                return
+                            }
+                            // 正文向下拖动添加/移除书签：起点在屏高 32% 以下、向下且纵向占优（对齐安卓 axis='pull'）
+                            if pullDrag {
+                                pullMark=min(1,max(0,d.height/92))
                                 return
                             }
                             // 横向拖动翻页进行中：继续跟手；同时记录沿翻页方向的反向累计位移
@@ -604,8 +646,14 @@ struct Reader:View {
                                 }
                                 return
                             }
-                            // 其余纵向拖动：保留原有的上滑呼出菜单跟手效果
-                            lift=min(1,max(0,-d.height/110))
+                            if d.height > 0 && abs(d.height) > abs(d.width)*1.3 && v.startLocation.y > g.size.height*0.32 {
+                                pullDrag=true
+                                pullMark=min(1,max(0,d.height/92))
+                                lift=0
+                                return
+                            }
+                            // 其余纵向拖动：不再跟手淡入菜单（安卓松手后才整条滑入）
+                            lift=0
                         }.onEnded { v in
                             let actual=v.translation
                             hasRead=true
@@ -614,6 +662,16 @@ struct Reader:View {
                                 exitDrag=false
                                 exitPull=0
                                 if actual.height <= -78 { exitReader() }
+                                return
+                            }
+                            // 下拉书签：滑到约 78px 松手才切换书签，否则回弹取消
+                            if pullDrag {
+                                pullDrag=false
+                                pullMark=0
+                                if actual.height >= 78 {
+                                    if let mark=pageMark { removeMark(mark);hint="已移除书签" }
+                                    else { toggleMark();hint="已添加书签" }
+                                }
                                 return
                             }
                             let smooth=turnStyle == .smooth && !reduceMotion
@@ -672,9 +730,10 @@ struct Reader:View {
                             if turnStyle == .vertical {
                                 if abs(d.height)>abs(d.width) && abs(d.height)>58 { turn(d.height<0 ? 1:-1) }
                             } else if abs(d.height)>abs(d.width) {
-                                if d.height < -65 { withAnimation(.snappy) { controls=true } }
-                                else if d.height > 90 && v.startLocation.y < g.size.height*0.32 { exitReader() }
-                            } else if abs(d.width)>65 {
+                                // 对齐安卓：非退出手势里的上滑（>52px）打开菜单；顶部 32% 内下滑（>88px）退出阅读
+                                if actual.height < -52 { withAnimation(.linear(duration:0.34)) { controls=true } }
+                                else if actual.height > 88 && v.startLocation.y <= g.size.height*0.32 { exitReader() }
+                            } else if abs(d.width)>44 {
                                 let delta=d.width<0 ? 1:-1
                                 // 平滑平移：松手后把已拖出的位移继续匀速推到整屏（整页翻完），到位再切页
                                 if coverSwipe(delta) { lift=0; return }
@@ -748,7 +807,7 @@ struct Reader:View {
         ZStack(alignment:.topTrailing) {
             Button {
                 moreOpen=false
-                withAnimation(.timingCurve(0.32,0,0.2,1,duration:0.44)) { searching=true }
+                withAnimation(.linear(duration:0.4)) { searching=true }
             } label:{
                 HStack(spacing:11) {
                     ZStack {
@@ -778,7 +837,7 @@ struct Reader:View {
     }
     // 红标：纯红色（#d23e3c）燕尾小缎带，从屏幕顶部滑下／向上收回
     private var ribbonShown:Bool {
-        ready && !controls && lift==0 && panel == nil && !searching && !pinned && error == nil && pageMark != nil
+        ready && !controls && lift==0 && panel == nil && !searching && !contentsOpen && !pinned && error == nil && pageMark != nil
     }
     private var ribbonLayer:some View {
         GeometryReader { _ in
@@ -852,7 +911,7 @@ struct Reader:View {
     private var menuPanel:some View {
         VStack(spacing:0) {
             HStack(spacing:10) {
-                menuPill("目录","list.bullet") { moreOpen=false; panel = .toc }
+                menuPill("目录","list.bullet") { moreOpen=false; withAnimation(.linear(duration:0.4)) { contentsOpen=true } }
                     .accessibilityIdentifier("reader.toc")
                 menuPill("设置","textformat") { moreOpen=false; controls=false;panel = .settings }
                 menuPill(style.paper == .night ? "日间":"夜间",style.paper == .night ? "sun.max":"moon") { moreOpen=false; night() }
@@ -940,7 +999,7 @@ struct Reader:View {
         .animation(.linear(duration:0.34), value:lift)
     }
     func note(_ text:String)->some View {
-        VStack { Spacer(); Text(text).font(.system(size:13)).foregroundStyle(.white).padding(12).background(.black.opacity(0.76),in:Capsule()).padding(.bottom,55) }
+        VStack { Spacer(); Text(text).font(.system(size:13)).foregroundStyle(.white).padding(.horizontal,19).padding(.vertical,11).background(Color(hex:0x132234).opacity(0.91),in:Capsule()).padding(.bottom,106) }
             .allowsHitTesting(false)
             .transition(.opacity.combined(with:.move(edge:.bottom)))
     }
@@ -986,10 +1045,10 @@ struct Reader:View {
     }
     private func toggleMark() {
         syncScroll()
-        if let mark=pageMark { removeMark(mark);return }
+        if let mark=pageMark { removeMark(mark);hint="已移除书签";return }
         if fixed {
             marks.insert(PageMark(chapter:index,title:title,offset:0,page:index+1,quote:title,edition:book.dataID),at:0)
-            persistMarks();return
+            persistMarks();hint="已添加书签";return
         }
         guard let pages,pages.ranges.indices.contains(page) else { return }
         let r=pages.ranges[page]
@@ -1001,6 +1060,7 @@ struct Reader:View {
             marks.insert(mark,at:0)
         }
         persistMarks()
+        hint="已添加书签"
     }
     func exitReader() {
         guard library.current?.id==book.id else { return }
@@ -1374,12 +1434,12 @@ struct ReaderSearch:View {
     @State private var state="输入关键词，搜索全书内容"
     @State private var searchTask:Task<Void,Never>?
     @FocusState private var focused:Bool
-    private var page:Color { night ? Color(hex:0x17191e):Color.white }
-    private var ink:Color { night ? Color(hex:0xbfc2c7):Color(hex:0x172231) }
-    private var sub:Color { night ? Color(hex:0x8b96a4):Color(hex:0x768291) }
-    private var soft:Color { night ? Color(hex:0x232a31):Color(hex:0xedf1f6) }
+    private var page:Color { night ? Color(hex:0x1b252b):Color.white }
+    private var ink:Color { night ? Color(hex:0xe2ebe9):Color(hex:0x172231) }
+    private var sub:Color { night ? Color(hex:0xa4b4be):Color(hex:0x768291) }
+    private var soft:Color { night ? Color(hex:0x2a383f):Color(hex:0xedf1f6) }
     private var hair:Color { ink.opacity(0.14) }
-    private var red:Color { night ? Color(hex:0xff6b5e):Color(hex:0xd9533f) }
+    private var red:Color { night ? Color(hex:0xd9533f):Color(hex:0xd9533f) }
     var body:some View {
         VStack(spacing:0) {
             HStack(spacing:8) {
@@ -1549,193 +1609,233 @@ struct ReaderContents:View {
     let chapters:[Chapter]
     let current:Int
     let marks:[PageMark]
+    let safeTop:CGFloat
+    let safeBottom:CGFloat
     let close:()->Void
     let choose:(Int,Int)->Void
     let remove:(PageMark)->Void
     @State private var bookmarks=false
-    @State private var seeking:Int?
-    @State private var scrubbing=false
-    @State private var railDragging=false
+    @State private var bottomTick=0
+    @State private var railActive=false
+    @State private var railTarget:Int?
     @Environment(\.colorScheme) private var scheme
-    @Namespace private var tabs
-    private var ink:Color { scheme == .dark ? Color(hex:0x85baff):Color(hex:0x245da5) }
-    private var paper:Color { scheme == .dark ? Color(hex:0x17191e):Color(hex:0xfafaf9) }
+    private var night:Bool { scheme == .dark }
+    private var page:Color { night ? Color(hex:0x1b252b):Color.white }
+    private var fg:Color { night ? Color(hex:0xe2ebe9):Color(hex:0x172231) }
+    private var sub:Color { night ? Color(hex:0xa4b4be):Color(hex:0x768291) }
+    private var soft:Color { night ? Color(hex:0x2a383f):Color(hex:0xedf1f6) }
+    private var hair:Color { night ? Color.white.opacity(0.12):Color(hex:0x8390a5).opacity(0.16) }
+    private let red=Color(hex:0xd9533f)
     var body:some View {
-        VStack(spacing:0) {
-            HStack(spacing:16) {
-                if !bookmarks {
-                    Cover(book:book).frame(width:50,height:72)
-                    VStack(alignment:.leading,spacing:7) {
-                        Text(book.title).font(.system(size:21,weight:.semibold,design:.serif)).lineLimit(2)
-                        if !book.author.isEmpty { Text(book.author).font(.subheadline).foregroundStyle(.secondary).lineLimit(1) }
-                    }
+        GeometryReader { geo in
+            let W=geo.size.width
+            VStack(spacing:0) {
+                header
+                ZStack(alignment:.topLeading) {
+                    directoryPane(width:W)
+                    bookmarksPane
+                        .offset(x:bookmarks ? 0:W)
+                        .allowsHitTesting(bookmarks)
+                        .accessibilityHidden(!bookmarks)
                 }
-                Spacer(minLength:0)
-                Button(action:close) {
-                    Image(systemName:"xmark").font(.system(size:14,weight:.semibold)).foregroundStyle(scheme == .dark ? Color.white:Color(hex:0x323942))
-                        .frame(width:36,height:36).background(.primary.opacity(0.055),in:Circle()).frame(width:46,height:46).contentShape(Rectangle())
-                }.accessibilityLabel("关闭目录")
-            }.padding(.horizontal,23).padding(.top,28).padding(.bottom,18)
+                .frame(maxWidth:.infinity,maxHeight:.infinity)
+                .clipped()
+                .padding(.bottom,safeBottom+28)
+            }
+            .frame(width:geo.size.width,height:geo.size.height,alignment:.top)
+        }
+        .background(page.ignoresSafeArea())
+        .foregroundStyle(fg)
+        .ignoresSafeArea()
+    }
+    // 顶栏（对齐安卓 .tocBar）：左返回 38px 圆形图标，中间「目录 / 书签」17px 半粗 + 红下划线，右「去底部」
+    private var header:some View {
+        HStack(spacing:10) {
+            Button(action:close) {
+                Image(systemName:"chevron.left").font(.system(size:21,weight:.medium))
+                    .frame(width:38,height:38).contentShape(Rectangle())
+            }.buttonStyle(MenuPressStyle()).accessibilityLabel("返回")
             HStack(spacing:26) {
-                tab(false,"目录",chapters.count)
-                tab(true,"书签",marks.count)
-                Spacer()
-            }.padding(.horizontal,25)
-            Divider().opacity(0.54)
-            if bookmarks {
-                if marks.isEmpty {
-                    VStack(spacing:14) {
-                        Image(systemName:"bookmark").font(.system(size:34,weight:.light)).foregroundStyle(.tertiary)
-                        Text("轻点阅读菜单右上角的书签，留住这一页").font(.subheadline).foregroundStyle(.secondary)
-                    }.frame(maxWidth:.infinity,maxHeight:.infinity)
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing:0) {
-                            ForEach(marks) { mark in
-                                let target=mark.position(in:chapters,book:book)
-                                HStack(alignment:.top,spacing:8) {
-                                    Button {
-                                        if let target { choose(target,mark.offset) }
-                                    } label:{
-                                        VStack(alignment:.leading,spacing:9) {
-                                            Text(mark.title).font(.headline).lineLimit(1)
-                                            Text(mark.quote).font(.system(size:15,design:.serif)).lineSpacing(5)
-                                                .foregroundStyle(.secondary).lineLimit(3)
-                                            Text(target == nil ? "当前版本未找到此章":"标记时 · 本章第 \(mark.page) 页")
-                                                .font(.caption).foregroundStyle(.secondary)
-                                        }.frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,18).contentShape(Rectangle())
-                                    }.disabled(target==nil)
-                                    Button { remove(mark) } label:{
-                                        Image(systemName:"bookmark.fill").foregroundStyle(ribbonColor).frame(width:44,height:48).contentShape(Rectangle())
-                                    }.accessibilityLabel("移除此书签")
-                                }
-                                Divider().opacity(0.48)
-                            }
-                        }.padding(.leading,25).padding(.trailing,14).padding(.bottom,25)
+                tabButton(false,"目录")
+                tabButton(true,"书签")
+            }.frame(maxWidth:.infinity)
+            Button {
+                bottomTick += 1
+            } label:{
+                VStack(spacing:1) {
+                    Image(systemName:"arrow.down").font(.system(size:15,weight:.medium))
+                    Text("去底部").font(.system(size:11))
+                }.foregroundStyle(sub).padding(.vertical,4).padding(.horizontal,2).contentShape(Rectangle())
+            }.buttonStyle(MenuPressStyle())
+        }
+        .padding(.leading,20).padding(.trailing,46)
+        .padding(.top,safeTop+10).padding(.bottom,4)
+        .background(page)
+    }
+    private func tabButton(_ saved:Bool,_ title:String)->some View {
+        let on=bookmarks==saved
+        return Button {
+            guard bookmarks != saved else { return }
+            railActive=false
+            withAnimation(.timingCurve(0.42,0,0.58,1,duration:0.52)) { bookmarks=saved }
+        } label:{
+            Text(title).font(.system(size:17,weight:.semibold))
+                .foregroundStyle(on ? fg:sub)
+                .padding(.vertical,9).padding(.horizontal,2)
+                .overlay(alignment:.bottom) {
+                    Capsule().fill(red).frame(width:16,height:3)
+                        .opacity(on ? 1:0)
+                        .scaleEffect(x:on ? 1:0.35,y:1,anchor:.center)
+                        .offset(y:-2)
+                }
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+            .animation(.timingCurve(0.3,0,0.2,1,duration:0.28),value:on)
+            .accessibilityAddTraits(on ? .isSelected:[])
+    }
+    // 目录页（对齐安卓 tocItems(false)）：书名作者块随内容滚动；章节名 17px 半粗，当前章红色，含书签加「· 已书签」
+    private func directoryPane(width:W)->some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment:.leading,spacing:0) {
+                    VStack(alignment:.leading,spacing:8) {
+                        Text(book.title).font(.system(size:21,weight:.bold)).lineLimit(1).foregroundStyle(fg)
+                        if !book.author.isEmpty {
+                            Text(book.author).font(.system(size:13)).foregroundStyle(sub).lineLimit(1)
+                        }
+                    }.frame(maxWidth:.infinity,alignment:.leading).padding(.top,12).padding(.bottom,10)
+                    let flagged=Set(marks.compactMap{$0.position(in:chapters,book:book)})
+                    ForEach(chapters.indices,id:/.self) { n in
+                        Button { choose(n,0) } label:{
+                            VStack(alignment:.leading,spacing:6) {
+                                (Text(chapters[n].title).font(.system(size:17,weight:.semibold)).foregroundColor(n==current ? red:fg)
+                                    + Text(flagged.contains(n) ? "  · 已书签":"").font(.system(size:11)).foregroundColor(sub))
+                                    .multilineTextAlignment(.leading)
+                                    .frame(maxWidth:.infinity,alignment:.leading)
+                                let words=wordCount(chapters[n])
+                                if words>0 { Text("\(words) 字").font(.system(size:12)).foregroundStyle(sub) }
+                            }.padding(.vertical,15).frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+                        }.buttonStyle(MenuPressStyle()).id(n)
                     }
                 }
-            } else {
-                let marked=Set(marks.compactMap{$0.position(in:chapters,book:book)})
-                ScrollViewReader { proxy in
-                    if chapters.count>1 {
-                        let n=min(chapters.count-1,max(0,seeking ?? current))
-                        VStack(spacing:2) {
-                            HStack {
-                                Text(chapters[n].title).font(.subheadline.weight(.medium)).lineLimit(1)
-                                Spacer()
-                                Text("\(n+1) / \(chapters.count)").monospacedDigit().font(.caption).foregroundStyle(.secondary)
-                            }
-                            Slider(value:Binding(get:{Double(n)},set:{ value in
-                                let dest=Int(value.rounded())
-                                seeking=dest
-                                if !scrubbing { proxy.scrollTo(dest,anchor:.center) }
-                            }),in:0...Double(chapters.count-1),step:1) { active in
-                                scrubbing=active
-                                if !active { proxy.scrollTo(seeking ?? current,anchor:.center) }
-                            }.accessibilityLabel("快速定位章节").tint(ink)
-                        }.padding(.horizontal,16).padding(.vertical,10).crystal(RoundedRectangle(cornerRadius:20))
-                            .padding(.horizontal,16).padding(.vertical,9)
-                    }
-                    ScrollView {
-                        LazyVStack(spacing:2) {
-                            ForEach(chapters.indices,id:\.self) { n in
-                                // 顶部滑块、右侧拖动条与列表高亮共用同一个定位值，三者始终对齐。
-                                let active=n==(seeking ?? current)
-                                Button { choose(n,0) } label:{
-                                    HStack(spacing:12) {
-                                        Group {
-                                            if active { Image(systemName:"text.alignleft").font(.system(size:15,weight:.semibold)) }
-                                            else { Text(String(format:"%02d",n+1)).font(.system(size:12,design:.rounded)).monospacedDigit().foregroundStyle(.tertiary) }
-                                        }.frame(minWidth:24)
-                                        Text(chapters[n].title).font(.system(size:16,weight:active ? .semibold:.regular))
-                                            .lineLimit(2).multilineTextAlignment(.leading)
-                                        Spacer(minLength:4)
-                                        if marked.contains(n) { Image(systemName:"bookmark.fill").font(.system(size:13)).foregroundStyle(ribbonColor).accessibilityLabel("含书签") }
-                                    }.padding(.horizontal,14).padding(.vertical,9).frame(minHeight:54)
-                                    .foregroundStyle(active ? ink:Color.primary)
-                                    .background(active ? ink.opacity(0.09):(seeking==n ? ink.opacity(0.055):Color.clear),in:RoundedRectangle(cornerRadius:15))
-                                    .contentShape(Rectangle())
-                                }.id(n)
-                            }
-                        }.padding(.horizontal,12).padding(.vertical,12)
-                    }.onAppear { proxy.scrollTo(seeking ?? current,anchor:.center) }
-                    .overlay {
-                        GeometryReader { rg in
-                            let h=rg.size.height
-                            let top:CGFloat=18
-                            let trackH=max(40,h-2*top)
-                            let n=min(chapters.count-1,max(0,seeking ?? current))
-                            let frac=chapters.count>1 ? Double(n)/Double(chapters.count-1):0
-                            ZStack {
-                                // 只在右侧 34pt 窄条上接管拖动，避免抢走目录列表自身的滚动。
-                                HStack(spacing:0) {
-                                    Spacer(minLength:0)
-                                    Color.clear.frame(width:34)
-                                        .contentShape(Rectangle())
-                                        .gesture(DragGesture(minimumDistance:0,coordinateSpace:.local)
-                                            .onChanged { v in
-                                                railDragging=true
-                                                let f=min(1,max(0,(v.location.y-top)/trackH))
-                                                let k=Int(round(f*Double(chapters.count-1)))
-                                                if seeking != k { seeking=k }
-                                                proxy.scrollTo(k,anchor:.center)
-                                            }
-                                            .onEnded { _ in railDragging=false }
-                                        )
-                                }.frame(maxWidth:.infinity,maxHeight:.infinity)
-                                Capsule().fill(.primary.opacity(railDragging ? 0.30:0.16))
-                                    .frame(width:5,height:trackH)
-                                    .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topTrailing)
-                                    .padding(.trailing,7).padding(.top,top)
-                                    .allowsHitTesting(false)
-                                Circle().fill(ink).frame(width:17,height:17)
-                                    .shadow(color:.black.opacity(0.2),radius:3,y:1)
-                                    .overlay(Circle().stroke(Color.white.opacity(0.92),lineWidth:2))
-                                    // x 偏移让圆点圆心落在轨道中心线上（轨道 5pt 宽，右内边距 7pt）。
-                                    .offset(x:6,y:top+CGFloat(frac)*trackH-8.5)
-                                    .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topTrailing)
-                                    .padding(.trailing,7)
-                                    .allowsHitTesting(false)
-                                if railDragging {
-                                    Text(chapters[n].title).font(.caption.weight(.medium)).lineLimit(1)
-                                        .padding(.horizontal,10).padding(.vertical,7)
-                                        .background(.regularMaterial,in:Capsule())
-                                        .frame(width:210,alignment:.trailing)
-                                        .offset(y:top+CGFloat(frac)*trackH-32)
-                                        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topTrailing)
-                                        .padding(.trailing,26)
-                                        .allowsHitTesting(false)
-                                }
-                            }
-                        }
-                    }
+                .padding(.leading,20).padding(.trailing,46)
+            }
+            .overlay(alignment:.trailing) {
+                if chapters.count>1 { rail(proxy:proxy) }
+            }
+            .task {
+                try? await Task.sleep(for:.milliseconds(60))
+                if !Task.isCancelled { proxy.scrollTo(current,anchor:.center) }
+            }
+            .onChange(of:bottomTick) { _,_ in
+                if let last=chapters.indices.last {
+                    withAnimation(.easeInOut(duration:0.3)) { proxy.scrollTo(last,anchor:.bottom) }
                 }
             }
-        }.background(alignment:.top) {
-            LinearGradient(colors:[ink.opacity(0.085),.clear],startPoint:.topLeading,endPoint:.bottom).frame(height:200)
-        }.background(paper).buttonStyle(.plain)
-        .overlay(alignment:.top) {
-            Capsule().fill(.primary.opacity(scheme == .dark ? 0.30:0.18))
-                .frame(width:32,height:3.5).padding(.top,10)
-                .allowsHitTesting(false).accessibilityHidden(true)
         }
-        .presentationDragIndicator(.hidden)
-        #if os(macOS)
-        .frame(width:384,height:610)
-        #endif
+        .background(page)
     }
-    private func tab(_ saved:Bool,_ title:String,_ count:Int)->some View {
-        Button {
-            withAnimation(.easeOut(duration:0.18)) { bookmarks=saved }
-        } label:{
-            HStack(alignment:.firstTextBaseline,spacing:5) {
-                Text(title).font(.system(size:17,weight:.semibold))
-                Text("\(count)").font(.system(size:12,weight:.medium,design:.rounded))
-            }.foregroundStyle(bookmarks==saved ? Color.primary:Color.secondary)
-                .frame(height:45).contentShape(Rectangle()).overlay(alignment:.bottom) {
-                    if bookmarks==saved { Capsule().fill(ink).frame(width:23,height:3).matchedGeometryEffect(id:"line",in:tabs) }
+    private func wordCount(_ c:Chapter)->Int {
+        c.text.unicodeScalars.reduce(0) { $0 + (CharacterSet.whitespacesAndNewlines.contains($1) ? 0:1) }
+    }
+    // 书签页（对齐安卓 tocItems(true)）：标题 16px 半粗 + 两行衬线摘录 + 标记时页码，右侧红色实心书签删除
+    private var bookmarksPane:some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                if marks.isEmpty {
+                    VStack(spacing:16) {
+                        Image(systemName:"book").font(.system(size:30,weight:.light)).foregroundStyle(sub)
+                        Text("轻点阅读菜单右上角的书签，留住这一页").font(.system(size:14)).foregroundStyle(sub)
+                    }.frame(maxWidth:.infinity).padding(.vertical,38)
+                } else {
+                    LazyVStack(spacing:0) {
+                        ForEach(marks.indices,id:/.self) { i in
+                            let mark=marks[i]
+                            let target=mark.position(in:chapters,book:book)
+                            HStack(alignment:.center,spacing:10) {
+                                Button {
+                                    if let target { choose(target,mark.offset) }
+                                } label:{
+                                    VStack(alignment:.leading,spacing:8) {
+                                        Text(mark.title).font(.system(size:16,weight:.semibold)).foregroundStyle(fg).lineLimit(1)
+                                        Text(mark.quote).font(.system(size:13,design:.serif)).foregroundStyle(sub).lineLimit(2)
+                                            .multilineTextAlignment(.leading).frame(maxWidth:.infinity,alignment:.leading)
+                                        Text(target==nil ? "当前版本未找到此章":"标记时 · 第 \(mark.page) 页")
+                                            .font(.system(size:13)).foregroundStyle(sub)
+                                    }.frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+                                }.buttonStyle(MenuPressStyle()).disabled(target==nil)
+                                Button { remove(mark) } label:{
+                                    Image(systemName:"bookmark.fill").font(.system(size:19)).foregroundStyle(red)
+                                        .frame(width:44,height:48).contentShape(Rectangle())
+                                }.buttonStyle(MenuPressStyle()).accessibilityLabel("移除此书签")
+                            }
+                            .padding(.vertical,14).frame(minHeight:55)
+                            .overlay(alignment:.bottom){ Rectangle().fill(hair).frame(height:1) }
+                            .id(i)
+                        }
+                    }
+                    .padding(.leading,20).padding(.trailing,46).padding(.bottom,8)
                 }
-        }.accessibilityAddTraits(bookmarks==saved ? .isSelected:[])
+            }
+            .onChange(of:bookmarks) { _,_ in
+                guard bookmarks,!marks.isEmpty else { return }
+                DispatchQueue.main.async { proxy.scrollTo(0,anchor:.top) }
+            }
+            .onChange(of:bottomTick) { _,_ in
+                guard bookmarks,!marks.isEmpty else { return }
+                withAnimation(.easeInOut(duration:0.3)) { proxy.scrollTo(marks.count-1,anchor:.bottom) }
+            }
+        }
+        .background(page)
+    }
+    // 右侧章节快速定位条（对齐安卓 .tocRail：24×52 圆角灰胶囊 + 上下箭头，拖动时左侧显示章节名气泡）
+    private func rail(proxy:ScrollViewProxy)->some View {
+        let n=chapters.count
+        let cur=min(n-1,max(0,railTarget ?? current))
+        let frac=n>1 ? CGFloat(cur)/CGFloat(n-1):0
+        return GeometryReader { g in
+            let top:CGFloat=6
+            let trackH=max(40,g.size.height-28)
+            let cy=top+frac*trackH
+            ZStack(alignment:.topTrailing) {
+                Color.clear.frame(width:30,height:g.size.height)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance:0,coordinateSpace:.local).onChanged { v in
+                        railActive=true
+                        let f=min(1,max(0,(v.location.y-top)/trackH))
+                        let k=Int((f*CGFloat(n-1)).rounded())
+                        if railTarget != k {
+                            railTarget=k
+                            proxy.scrollTo(k,anchor:.center)
+                        }
+                    }.onEnded { _ in railActive=false })
+                VStack(spacing:3) {
+                    Image(systemName:"chevron.up").font(.system(size:11,weight:.semibold))
+                    Image(systemName:"chevron.down").font(.system(size:11,weight:.semibold))
+                }.foregroundStyle(sub)
+                .frame(width:24,height:52)
+                .background(soft,in:RoundedRectangle(cornerRadius:12,style:.continuous))
+                .overlay(RoundedRectangle(cornerRadius:12,style:.continuous).stroke(night ? Color.white.opacity(0.08):Color.black.opacity(0.07),lineWidth:1))
+                .shadow(color:.black.opacity(night ? 0.25:0.1),radius:4,y:2)
+                .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topTrailing)
+                .padding(.trailing,3)
+                .offset(y:cy-26)
+                .allowsHitTesting(false)
+                if railActive {
+                    Text(chapters[cur].title).font(.system(size:12,weight:.medium)).foregroundStyle(.white)
+                        .lineLimit(1)
+                        .padding(.horizontal,11).padding(.vertical,7)
+                        .background(Color(hex:0x132234).opacity(0.91),in:RoundedRectangle(cornerRadius:9,style:.continuous))
+                        .frame(maxWidth:230,alignment:.trailing)
+                        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topTrailing)
+                        .padding(.trailing,34)
+                        .offset(y:cy-15)
+                        .allowsHitTesting(false)
+                }
+            }
+            .frame(width:30,height:g.size.height)
+        }
+        .frame(width:30)
     }
 }
 #if os(iOS)
