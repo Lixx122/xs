@@ -2,6 +2,9 @@ import SwiftUI
 import UniformTypeIdentifiers
 import ImageIO
 import PhotosUI
+#if os(iOS)
+import UIKit
+#endif
 
 enum SectionTab:Int,CaseIterable {
     case shelf,stats
@@ -56,6 +59,61 @@ private let bookImportTypes:[UTType] = {
     return types
 }()
 
+#if os(iOS)
+// 书籍/文件夹导入直接呼叫 UIKit 文件选择器：SwiftUI 的 .fileImporter 在部分真机上
+// 会出现「文件能显示但点了没反应、选择器也不关」，改成 in-process 的
+// UIDocumentPickerViewController 由本类持有 delegate；文件用 asCopy 直接拷入应用
+// 沙盒，顺带绕开 iOS 26 读取选择器文件时的安全作用域权限问题。
+@MainActor
+private final class DocumentPicker:NSObject,UIDocumentPickerDelegate {
+    static let shared=DocumentPicker()
+    private var completion:(@MainActor (URL?)->Void)?
+    private weak var active:UIDocumentPickerViewController?
+    func present(types:[UTType],folder:Bool,completion:@escaping @MainActor (URL?)->Void) {
+        guard self.completion == nil else { return }
+        let scenes=UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene=scenes.first(where:{ $0.activationState == .foregroundActive }) ?? scenes.first
+        guard let scene,let window=scene.windows.first(where:{ $0.isKeyWindow }) ?? scene.windows.first,
+              let root=window.rootViewController,
+              let top=root.topMostPresented() else { return }
+        self.completion=completion
+        let controller=UIDocumentPickerViewController(forOpeningContentTypes:types,asCopy:!folder)
+        controller.delegate=self
+        controller.allowsMultipleSelection=false
+        controller.modalPresentationStyle = .formSheet
+        active=controller
+        top.present(controller,animated:true)
+        // 菜单收起瞬间若呈现被打断，1 秒后复位，避免之后再点「导入」都没反应。
+        Task { @MainActor [weak self,weak controller] in
+            try? await Task.sleep(for:.seconds(1))
+            guard let self,let controller,self.active === controller,self.completion != nil else { return }
+            if controller.presentingViewController == nil {
+                self.completion=nil;self.active=nil
+            }
+        }
+    }
+    func documentPicker(_ controller:UIDocumentPickerViewController,didPickDocumentsAt urls:[URL]) {
+        let done=completion
+        completion=nil
+        done?(urls.first)
+        if controller.presentingViewController != nil { controller.dismiss(animated:true) }
+    }
+    func documentPickerWasCancelled(_ controller:UIDocumentPickerViewController) {
+        let done=completion
+        completion=nil
+        done?(nil)
+    }
+}
+private extension UIViewController {
+    // 从最上层已弹出的控制器继续呈现，避免弹层还没消失时 present 失败。
+    func topMostPresented()->UIViewController? {
+        var top:UIViewController=self
+        while let next=top.presentedViewController,!next.isBeingDismissed { top=next }
+        return top
+    }
+}
+#endif
+
 struct Home:View {
     @Environment(Library.self) var library
     private enum Destination:Hashable { case find }
@@ -64,8 +122,7 @@ struct Home:View {
     @AppStorage("app.appearance") private var mode=AppAppearance.system
     @Environment(\.colorScheme) private var scheme
     @State private var pendingRead:Book?
-    // 只用一个文件选择器：同一个视图上挂两个 fileImporter 会互相抢，
-    // 表现为点「导入本地书籍」却弹出只能选文件夹的那个——文件能看到但点不动、选择器也不关。
+    // macOS 仍用 SwiftUI 的 fileImporter；iOS 走 UIKit 选择器（见 DocumentPicker）。
     @State private var importing=false
     @State private var importFolder=false
     var body:some View {
@@ -74,7 +131,7 @@ struct Home:View {
             Group {
                 switch tab {
                 case .shelf:
-                    Shelf(find:{path.append(.find)},add:{ importFolder=false;importing=true },folder:{ importFolder=true;importing=true },onStats:{ withAnimation(.linear(duration:0.36)) { tab = .stats } })
+                    Shelf(find:{path.append(.find)},add:{ pickImport(folder:false) },folder:{ pickImport(folder:true) },onStats:{ withAnimation(.linear(duration:0.36)) { tab = .stats } })
                 case .stats: ReadingStats(onBack:{ withAnimation(.linear(duration:0.36)) { tab = .shelf } })
                 }
             }.frame(maxWidth:.infinity,maxHeight:.infinity).transition(.opacity)
@@ -96,21 +153,17 @@ struct Home:View {
         .sheet(item:$library.details,onDismiss:{
             if let pendingRead { library.open(pendingRead);self.pendingRead=nil }
         }) { book in BookDetails(original:book,onRead:{pendingRead=$0}) }
+        #if os(macOS)
         .fileImporter(isPresented:$importing,allowedContentTypes:importFolder ? [.folder]:bookImportTypes) { result in
             let folder=importFolder
             switch result {
-            case .success(let url):
-                // 等文件选择器收起再开始导入，否则导入失败的提示会被正在消失的弹层吞掉。
-                Task {
-                    try? await Task.sleep(for:.milliseconds(320))
-                    if folder { await library.importFolder(url) } else { await library.importBook(url) }
-                }
+            case .success(let url): startImport(url,folder:folder)
             case .failure(let error):
-                // 用户点「取消」不算错误，别弹报错框。
                 let ns=error as NSError
                 if ns.domain != NSCocoaErrorDomain || ns.code != NSUserCancelledError { library.message = error.localizedDescription }
             }
         }
+        #endif
         .alert("阅读",isPresented:Binding(get:{ library.message != nil },set:{if !$0 { library.message=nil }})) {
             Button("好") { library.message = nil }
         } message:{ Text(library.message ?? "") }
@@ -119,6 +172,23 @@ struct Home:View {
         #else
         .sheet(item:$library.current) { book in ReadingSession(initial:book,night:(mode.scheme ?? scheme) == .dark).frame(width:393,height:760) }
         #endif
+    }
+    @MainActor private func pickImport(folder:Bool) {
+        #if os(iOS)
+        DocumentPicker.shared.present(types:folder ? [.folder]:bookImportTypes,folder:folder) { url in
+            guard let url else { return }
+            startImport(url,folder:folder)
+        }
+        #else
+        importFolder=folder;importing=true
+        #endif
+    }
+    @MainActor private func startImport(_ url:URL,folder:Bool) {
+        // 等文件选择器收起再开始导入，否则导入失败的提示会被正在消失的弹层吞掉。
+        Task { @MainActor in
+            try? await Task.sleep(for:.milliseconds(320))
+            if folder { await library.importFolder(url) } else { await library.importBook(url) }
+        }
     }
 }
 private struct LocalSearch:View {
