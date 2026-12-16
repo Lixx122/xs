@@ -10,6 +10,7 @@ enum SectionTab:Int,CaseIterable {
 }
 extension View {
     @ViewBuilder func crystal<S:Shape>(_ shape:S, press:Bool = false) -> some View {
+        #if compiler(>=6.2)
         if #available(iOS 26, macOS 26, *) {
             self.glassEffect(.regular.interactive(press),in:shape)
                 .background(.background.opacity(0.34),in:shape)
@@ -19,15 +20,28 @@ extension View {
                 .overlay(shape.stroke(.white.opacity(0.36),lineWidth:0.7))
                 .shadow(color:.black.opacity(0.09),radius:9,y:4)
         }
+        #else
+        self.background(.ultraThinMaterial,in:shape)
+            .overlay(shape.stroke(.white.opacity(0.36),lineWidth:0.7))
+            .shadow(color:.black.opacity(0.09),radius:9,y:4)
+        #endif
     }
     @ViewBuilder func glassGroup(distance:CGFloat = 8) -> some View {
+        #if compiler(>=6.2)
         if #available(iOS 26, macOS 26, *) {
             GlassEffectContainer(spacing:distance) { self }
         } else { self }
+        #else
+        self
+        #endif
     }
     @ViewBuilder func lens(_ id:String,in space:Namespace.ID)->some View {
+        #if compiler(>=6.2)
         if #available(iOS 26,macOS 26,*) { self.glassEffectID(id,in:space) }
         else { self }
+        #else
+        self
+        #endif
     }
 }
 
