@@ -206,7 +206,8 @@ struct Reader:View {
             }
         }.foregroundStyle(style.ink).buttonStyle(.plain).tint(.accentInk)
         #if os(iOS)
-        .statusBarHidden(hideStatus)
+        // 状态栏：开启「隐藏系统状态栏」时只在正文静读隐藏，呼出菜单/目录/设置/搜索时显示
+        .statusBarHidden(hideStatus && !controls && panel == nil && !searching)
         // 进入阅读界面时隐藏底部 Home 手势指示条（离开阅读页自动恢复）
         .persistentSystemOverlays(.hidden)
         .modifier(VolumePaging(enabled:volume && scenePhase == .active && !controls && panel==nil && ready && error==nil,turn:turn))
