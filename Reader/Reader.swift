@@ -1783,6 +1783,21 @@ struct ReaderContents:View {
     @State private var railActive=false
     @State private var railTarget:Int?
     @State private var scrollMetrics=TOCScrollMetrics()
+    // 目录/书签跟手切换（对齐安卓 toc touchmove / tocDragEnd）：
+    // pane=0 目录、pane=1 书签；书签页始终叠在目录上方并位于屏幕右侧 W*(1-pane)。
+    @State private var pane:Double=0
+    @State private var paneAnimating=false
+    @State private var bookmarkResetTick=0
+    // 目录页从左边缘向右滑退出目录（整页跟手右移，松手滑出或回弹）
+    @State private var exitDrag:Double=0
+    @State private var exitAnimating=false
+    // dragMode: 0 未定 / 1 目录→书签 / 2 书签→目录 / 3 边缘退出 / 4 忽略 / 5 纵向
+    @State private var dragMode=0
+    @State private var paneFrom:Double=0
+    @State private var dragLastX:CGFloat=0
+    @State private var dragLastAt=Date()
+    @State private var dragVX:CGFloat=0
+    @State private var dragSeq=0
     @Environment(\.colorScheme) private var scheme
     private var night:Bool { scheme == .dark }
     private var page:Color { night ? Color(hex:0x1b252b):Color.white }
@@ -1798,18 +1813,23 @@ struct ReaderContents:View {
                 header
                 ZStack(alignment:.topLeading) {
                     directoryPane(width:W)
+                        .allowsHitTesting(!bookmarks && pane < 0.001)
+                        .accessibilityHidden(bookmarks)
                     bookmarksPane
-                        .offset(x:bookmarks ? 0:W)
-                        .allowsHitTesting(bookmarks)
+                        .offset(x: W*(1-CGFloat(pane)))
+                        .allowsHitTesting(bookmarks && pane > 0.999)
                         .accessibilityHidden(!bookmarks)
                 }
                 .frame(maxWidth:.infinity,maxHeight:.infinity)
                 .clipped()
                 .padding(.bottom,safeBottom+28)
+                .contentShape(Rectangle())
+                .simultaneousGesture(contentGesture(width:W))
             }
             .frame(width:geo.size.width,height:geo.size.height,alignment:.top)
+            .background(page)
+            .offset(x: W*CGFloat(exitDrag))
         }
-        .background(page.ignoresSafeArea())
         .foregroundStyle(fg)
         .ignoresSafeArea()
     }
