@@ -84,6 +84,9 @@ struct Reader:View {
     @State private var aheadSpan = 0.0
     @State private var aheadAt = Date.distantPast
     @State private var aheadToken = 0      // 让过期的落地回调失效
+    // 连点时当前动画窗口外的点击先排队（不丢点击）：等当前页落地后按队列顺序接着翻，
+    // 预挂页仍保持当前页 ±2，不会因为连点临时创建大量整页纹理导致掉帧。
+    @State private var pendingTurns:[Int] = []
     // 从菜单里切换章节后，短时间内锁住菜单：切换瞬间的误触不会把菜单关掉，可以连续切章。
     @State private var menuLockUntil = Date.distantPast
     private var menuLocked:Bool { Date() < menuLockUntil }
@@ -287,7 +290,12 @@ struct Reader:View {
         .onChange(of:scenePhase) { _,phase in if phase != .active { syncScroll();library.flushPosition() } }
         // 章节切换排版完成后，菜单锁再留 0.25 秒就放开：既能挡住切换瞬间的误触，
         // 又不会让菜单长时间点不动。
-        .onChange(of:ready) { _,value in if value { menuLockUntil = Date().addingTimeInterval(0.25) } }
+        .onChange(of:ready) { _,value in
+            if value {
+                menuLockUntil = Date().addingTimeInterval(0.25)
+                drainPendingTurns()
+            }
+        }
         .onDisappear { library.flushPosition() }
         // 首次打开书籍（每次启动应用一次）：排版就绪后延迟约 0.85 秒提示「从屏幕底部上滑可退出阅读」
         .task(id:ready) {
@@ -574,8 +582,6 @@ struct Reader:View {
                             hasRead = true
                             if (0.28...0.72).contains(p.x/max(1,g.size.width)) { toggle() }
                             else {
-                                // 回弹动画进行中忽略轻点翻页；自动翻页中允许连点续接
-                                if smoothTurn && turn.dir != 0 && ahead == 0 { return }
                                 turn(bothNext || p.x > g.size.width/2 ? 1:-1)
                             }
                         }
@@ -1054,8 +1060,9 @@ struct Reader:View {
         else { previousPaper = style.paper; style.paper = .night }
     }
     func toggle() { syncScroll(); if controls { moreOpen=false }; withAnimation(.linear(duration:0.34)) { controls.toggle() } }
-    func jump(_ dest:Int,last:Bool = false,offset:Int=0) {
+    func jump(_ dest:Int,last:Bool = false,offset:Int=0,keepPending:Bool=false) {
         guard chapters.indices.contains(dest) else { return }
+        if !keepPending { pendingTurns.removeAll() }
         cross=nil;crossOffset=0;drag=0;coverBusy=false
         aheadToken+=1;ahead=0;turn.dir=0;turn.u=0;aheadFrom=0;aheadSpan=0;swipeDragging=false;swipeRev=0
         anchor=last ? Int.max:offset
@@ -1124,7 +1131,7 @@ struct Reader:View {
     }
     // 提交一次整页平移：从 p0（0=点击翻页，>0=松手时的拖动进度）线性滑到 1 页。
     // 用 SwiftUI 的动画完成回调落地，不再用 asyncAfter 猜时长（早一帧会看到末尾闪跳）。
-    private func startCoverCommit(_ dir:Int,p0:Double)->Bool {
+    private func startCoverCommit(_ dir:Int,p0:Double,duration:Double?=nil)->Bool {
         // 已经拖到整页：没有剩余位移可动画，直接落地（值不变时 SwiftUI 不会触发完成回调）
         if 1-p0 <= 0.001 {
             ahead=dir;turn.dir=dir;turn.u=1
@@ -1132,7 +1139,7 @@ struct Reader:View {
             finishCover(aheadToken)
             return true
         }
-        let span=settleSpan(1-p0)
+        let span=duration ?? settleSpan(1-p0)
         ahead=dir
         aheadFrom=p0
         aheadAt=Date()
@@ -1171,6 +1178,7 @@ struct Reader:View {
                 withTransaction(t) {
                     turn.u=0;turn.dir=0;ahead=0;aheadFrom=0;aheadSpan=0;lift=0
                 }
+                self.drainPendingTurns()
             }
         }
     }
@@ -1184,8 +1192,10 @@ struct Reader:View {
                 ahead=0;turn.dir=0;turn.u=0;aheadFrom=0;aheadSpan=0
                 setPage(dest)
             }
+            drainPendingTurns()
         } else {
             resetCoverImmediate()
+            drainPendingTurns()
         }
     }
     // 反向点击时立即结束当前翻页（无动画到达目标页）
@@ -1217,43 +1227,139 @@ struct Reader:View {
         let toPage=delta<0 ? next.ranges.count-1:0
         return CrossTurn(to:target,toPage:toPage,direction:delta)
     }
+    // 连点续接（仅限预挂的当前页 ±2，不新建整页视图）：从当前进度继续匀速滑到下一目标
+    private func joinCover(_ delta:Int) {
+        guard let pages, ahead != 0 else { return }
+        let next=ahead+delta
+        guard abs(next) <= 2, pages.ranges.indices.contains(page+next) else { queuePendingTurn(delta); return }
+        let cur=min(Double(abs(ahead)),max(0,presentedAhead()))
+        let span=settleSpan(Double(abs(next))-cur)
+        aheadFrom=cur;aheadAt=Date();aheadSpan=span;ahead=next
+        aheadToken+=1
+        let token=aheadToken
+        withAnimation(.linear(duration:span), completionCriteria:.removed) {
+            turn.u=Double(abs(next))
+        } completion: {
+            DispatchQueue.main.async { finishCover(token) }
+        }
+    }
+    private func queuePendingTurn(_ delta:Int) {
+        if pendingTurns.count < 40 { pendingTurns.append(delta) }
+    }
+    // 平滑模式轻点总入口：每个点击都不会被丢弃——能并入当前平移就并入，否则排队；
+    // 当前页落地后立即接续（见 drainPendingTurns），连点再快也按点击次数翻页。
+    private func smoothTurnRequest(_ delta:Int) {
+        guard let pages else { return }
+        if coverBusy || cross != nil {
+            queuePendingTurn(delta); return
+        }
+        if ahead != 0 {
+            let curDir = ahead > 0 ? 1:-1
+            if curDir == delta {
+                if abs(ahead) < 2 && pages.ranges.indices.contains(page+ahead+delta) {
+                    joinCover(delta)
+                } else {
+                    queuePendingTurn(delta)
+                }
+                return
+            }
+            // 反向点击：先把当前翻页直接落地，取消排队，再从新页反向翻
+            pendingTurns.removeAll()
+            finishCoverNow()
+            guard let now = self.pages else { return }
+            if now.ranges.indices.contains(page+delta) {
+                _ = startCoverCommit(delta,p0:0)
+            } else if chapters.indices.contains(index+delta) {
+                startChapterCover(delta)
+            } else {
+                hint = delta>0 ? "全书完":"已是第一页"
+            }
+            return
+        }
+        if turn.dir != 0 {
+            // 回弹动画进行中：先记下，回弹结束后立刻翻
+            queuePendingTurn(delta); return
+        }
+        if pages.ranges.indices.contains(page+delta) {
+            _ = startCoverCommit(delta,p0:0)
+        } else if chapters.indices.contains(index+delta) {
+            startChapterCover(delta)
+        } else {
+            hint = delta>0 ? "全书完":"已是第一页"
+        }
+    }
+    // 平滑模式跨章整页覆盖（旧页滑出/上一章末页滑入）；完成后落地并在就绪时继续处理排队的点击
+    private func startChapterCover(_ delta:Int) {
+        guard let next=crossReady(delta), paperSize.width>0 else {
+            resetCoverImmediate()
+            jump(index+delta,last:delta<0)
+            DispatchQueue.main.async { self.drainPendingTurns() }
+            return
+        }
+        let width=paperSize.width
+        resetCoverImmediate()
+        coverBusy=true
+        cross=next
+        crossOffset=0
+        DispatchQueue.main.async {
+            withAnimation(.linear(duration:turnDuration), completionCriteria:.removed) {
+                crossOffset = -CGFloat(delta)*width
+            } completion: {
+                DispatchQueue.main.async {
+                    coverBusy=false
+                    guard let done=cross, done.to==next.to else { return }
+                    cross=nil;crossOffset=0
+                    jump(next.to,last:delta<0,keepPending:true)
+                    DispatchQueue.main.async { self.drainPendingTurns() }
+                }
+            }
+        }
+    }
+    // 落地后接续排队点击：连续点得越快，后续单页用更短时长（130~180ms/页）追赶，避免越点越拖
+    private func drainPendingTurns() {
+        guard smoothTurn, !pendingTurns.isEmpty, cross == nil, !coverBusy, turn.dir == 0, ahead == 0 else { return }
+        guard ready, error == nil, pages != nil else { return }
+        let delta=pendingTurns.removeFirst()
+        let fast = !pendingTurns.isEmpty
+        let span:Double? = fast ? (pendingTurns.count >= 2 ? 0.13:0.18) : nil
+        DispatchQueue.main.async {
+            guard self.smoothTurn, self.cross == nil, !self.coverBusy, self.turn.dir == 0, self.ahead == 0,
+                  self.ready, self.error == nil, let pg=self.pages else {
+                if self.smoothTurn { self.pendingTurns.insert(delta,at:0) }
+                return
+            }
+            if pg.ranges.indices.contains(self.page+delta) {
+                _ = self.startCoverCommit(delta,p0:0,duration:span)
+            } else if self.chapters.indices.contains(self.index+delta) {
+                self.startChapterCover(delta)
+            } else {
+                self.pendingTurns.removeAll()
+                self.hint = delta>0 ? "全书完":"已是第一页"
+            }
+        }
+    }
     func turn(_ delta:Int) {
-        if cross != nil { return }
+        if cross != nil {
+            if smoothTurn { queuePendingTurn(delta) }
+            return
+        }
         #if os(iOS)
         if rolling {scrollHandle.view?.advance(delta,animated:!reduceMotion);return}
         #endif
         if fixed { jump(index+delta);return }
         guard let pages else { return }
         let vertical=turnStyle == .vertical
+        // 平滑模式：轻点一律走「不丢点击」的入口（覆盖平移 + 排队续翻）
+        if smoothTurn && !vertical {
+            smoothTurnRequest(delta)
+            return
+        }
         if pages.ranges.indices.contains(page+delta) {
-            // 平滑翻页：整页覆盖平移（拖动/点击共用）；上下模式/瞬时/卷页保持原样
-            if coverSwipe(delta) { return }
             withAnimation(reduceMotion || turnStyle == .instant || turnStyle == .curl ? nil:.linear(duration:turnDuration)) { drag=0;setPage(page+delta) }
         } else if chapters.indices.contains(index+delta) {
             let target=index+delta
-            // 跨章：平滑模式下用整页覆盖平移衔接（旧页滑出、新章首页/上一章末页接上），不再瞬间切页。
-            if smoothTurn && !vertical && paperSize.width>0, let next=crossReady(delta) {
-                let width=paperSize.width
-                resetCoverImmediate()
-                coverBusy=true
-                cross=next
-                crossOffset=0
-                DispatchQueue.main.async {
-                    withAnimation(.linear(duration:turnDuration), completionCriteria:.removed) {
-                        crossOffset = -CGFloat(delta)*width
-                    } completion: {
-                        DispatchQueue.main.async {
-                            coverBusy=false
-                            guard let done=cross, done.to==next.to else { return }
-                            cross=nil;crossOffset=0
-                            jump(next.to,last:delta<0)
-                        }
-                    }
-                }
-            } else {
-                withAnimation(reduceMotion || turnStyle == .instant ? nil:.linear(duration:turnDuration)) { drag=0 }
-                jump(target,last:delta<0)
-            }
+            withAnimation(reduceMotion || turnStyle == .instant ? nil:.linear(duration:turnDuration)) { drag=0 }
+            jump(target,last:delta<0)
         } else { drag=0; hint = delta>0 ? "全书完":"已是第一页" }
     }
     func setPage(_ dest:Int) {
@@ -1414,7 +1520,19 @@ private struct HeadChevron:Shape {
         return path
     }
 }
+// 目录右侧定位条的上下箭头（参考图：16×42 灰胶囊，细线圆头）
+private struct RailChevron:Shape {
+    let up:Bool
+    func path(in rect:CGRect)->Path {
+        var p=Path()
+        p.move(to:CGPoint(x:rect.minX,y:up ? rect.maxY:rect.minY))
+        p.addLine(to:CGPoint(x:rect.midX,y:up ? rect.minY:rect.maxY))
+        p.addLine(to:CGPoint(x:rect.maxX,y:up ? rect.maxY:rect.minY))
+        return p
+    }
+}
 // 上滑退出提示里的向上箭头：24 网格（M12 19 V5 M6 11 L12 5 L18 11）
+
 private struct ExitArrow:Shape {
     func path(in rect:CGRect)->Path {
         func p(_ x:CGFloat,_ y:CGFloat)->CGPoint { CGPoint(x:rect.minX+rect.width*x/24,y:rect.minY+rect.height*y/24) }
@@ -1759,14 +1877,13 @@ private struct ReaderBattery:View {
 }
 #endif
 
-// 目录滚动几何：用于右侧定位条与列表滚动位置实时同步
-private struct TOCScrollMetrics:Equatable {
-    var offset:CGFloat=0
-    var height:CGFloat=0
-}
-private struct TOCScrollKey:PreferenceKey {
-    static var defaultValue:TOCScrollMetrics=TOCScrollMetrics()
-    static func reduce(value:inout TOCScrollMetrics,nextValue:()->TOCScrollMetrics) { value=nextValue() }
+// 目录每一章可见行在滚动视口里的位置：用于把右侧定位条和「当前屏幕中间的实际章节」对齐
+// （章节标题可能换行，不能用滚动百分比近似章节序号）。
+private struct TOCRowFramesKey:PreferenceKey {
+    static var defaultValue:[Int:CGRect]=[:]
+    static func reduce(value:inout [Int:CGRect],nextValue:()->[Int:CGRect]) {
+        value.merge(nextValue(),uniquingKeysWith:{ $1 })
+    }
 }
 struct ReaderContents:View {
     let book:Book
@@ -1782,7 +1899,9 @@ struct ReaderContents:View {
     @State private var bottomTick=0
     @State private var railActive=false
     @State private var railTarget:Int?
-    @State private var scrollMetrics=TOCScrollMetrics()
+    @State private var railDragFrac:CGFloat?=nil
+    @State private var scrollChapter:Int?=nil
+    @State private var tocCentered=false
     // 目录/书签跟手切换（对齐安卓 toc touchmove / tocDragEnd）：
     // pane=0 目录、pane=1 书签；书签页始终叠在目录上方并位于屏幕右侧 W*(1-pane)。
     @State private var pane:Double=0
@@ -2023,52 +2142,68 @@ struct ReaderContents:View {
     }
     // 目录页（对齐安卓 tocItems(false)）：书名作者块随内容滚动；章节名 17px 半粗，当前章红色，含书签加「· 已书签」
     private func directoryPane(width:CGFloat)->some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment:.leading,spacing:0) {
-                    VStack(alignment:.leading,spacing:8) {
-                        Text(book.title).font(.system(size:21,weight:.bold)).lineLimit(1).foregroundStyle(fg)
-                        if !book.author.isEmpty {
-                            Text(book.author).font(.system(size:13)).foregroundStyle(sub).lineLimit(1)
+        GeometryReader { outer in
+            let viewport=outer.size.height
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment:.leading,spacing:0) {
+                        VStack(alignment:.leading,spacing:8) {
+                            Text(book.title).font(.system(size:21,weight:.bold)).lineLimit(1).foregroundStyle(fg)
+                            if !book.author.isEmpty {
+                                Text(book.author).font(.system(size:13)).foregroundStyle(sub).lineLimit(1)
+                            }
+                        }.frame(maxWidth:.infinity,alignment:.leading).padding(.top,12).padding(.bottom,10)
+                        let flagged=Set(marks.compactMap{$0.position(in:chapters,book:book)})
+                        ForEach(chapters.indices,id:\.self) { n in
+                            Button { choose(n,0) } label:{
+                                VStack(alignment:.leading,spacing:6) {
+                                    (Text(chapters[n].title).font(.system(size:17,weight:.semibold)).foregroundColor(n==current ? red:fg)
+                                        + Text(flagged.contains(n) ? "  · 已书签":"").font(.system(size:11)).foregroundColor(sub))
+                                        .multilineTextAlignment(.leading)
+                                        .frame(maxWidth:.infinity,alignment:.leading)
+                                    let words=wordCount(chapters[n])
+                                    if words>0 { Text("\(words) 字").font(.system(size:12)).foregroundStyle(sub) }
+                                }.padding(.vertical,15).frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+                            }.buttonStyle(MenuPressStyle())
+                            .background {
+                                GeometryReader { rg in
+                                    Color.clear.preference(key:TOCRowFramesKey.self,
+                                                           value:[n:rg.frame(in:.named("tocScroll"))])
+                                }
+                            }
+                            .id(n)
                         }
-                    }.frame(maxWidth:.infinity,alignment:.leading).padding(.top,12).padding(.bottom,10)
-                    let flagged=Set(marks.compactMap{$0.position(in:chapters,book:book)})
-                    ForEach(chapters.indices,id:\.self) { n in
-                        Button { choose(n,0) } label:{
-                            VStack(alignment:.leading,spacing:6) {
-                                (Text(chapters[n].title).font(.system(size:17,weight:.semibold)).foregroundColor(n==current ? red:fg)
-                                    + Text(flagged.contains(n) ? "  · 已书签":"").font(.system(size:11)).foregroundColor(sub))
-                                    .multilineTextAlignment(.leading)
-                                    .frame(maxWidth:.infinity,alignment:.leading)
-                                let words=wordCount(chapters[n])
-                                if words>0 { Text("\(words) 字").font(.system(size:12)).foregroundStyle(sub) }
-                            }.padding(.vertical,15).frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
-                        }.buttonStyle(MenuPressStyle()).id(n)
+                    }
+                    .padding(.leading,20).padding(.trailing,46)
+                }
+                .coordinateSpace(name:"tocScroll")
+                .onPreferenceChange(TOCRowFramesKey.self) { frames in
+                    guard tocCentered, !railActive, viewport>0, !frames.isEmpty else { return }
+                    let mid=viewport/2
+                    var best:Int?=nil
+                    var bestDist=CGFloat.greatestFiniteMagnitude
+                    for (k,r) in frames {
+                        if r.minY <= mid && mid <= r.maxY { best=k; bestDist=0; break }
+                        let dist=abs(r.midY-mid)
+                        if dist<bestDist { bestDist=dist; best=k }
+                    }
+                    if let best, bestDist<viewport, scrollChapter != best { scrollChapter=best }
+                }
+                .overlay(alignment:.trailing) {
+                    if chapters.count>1 && !bookmarks { rail(proxy:proxy,viewport:viewport) }
+                }
+                .task {
+                    try? await Task.sleep(for:.milliseconds(60))
+                    if !Task.isCancelled {
+                        proxy.scrollTo(current,anchor:.center)
+                        scrollChapter=current
+                        tocCentered=true
                     }
                 }
-                .padding(.leading,20).padding(.trailing,46)
-                .background {
-                    GeometryReader { g in
-                        Color.clear.preference(key:TOCScrollKey.self,value:TOCScrollMetrics(
-                            offset:-g.frame(in:.named("tocScroll")).minY,
-                            height:g.size.height))
+                .onChange(of:bottomTick) { _,_ in
+                    if let last=chapters.indices.last {
+                        withAnimation(.easeInOut(duration:0.3)) { proxy.scrollTo(last,anchor:.bottom) }
                     }
-                }
-            }
-            .coordinateSpace(name:"tocScroll")
-            .onPreferenceChange(TOCScrollKey.self) { metric in
-                if metric != scrollMetrics { scrollMetrics=metric }
-            }
-            .overlay(alignment:.trailing) {
-                if chapters.count>1 { rail(proxy:proxy) }
-            }
-            .task {
-                try? await Task.sleep(for:.milliseconds(60))
-                if !Task.isCancelled { proxy.scrollTo(current,anchor:.center) }
-            }
-            .onChange(of:bottomTick) { _,_ in
-                if let last=chapters.indices.last {
-                    withAnimation(.easeInOut(duration:0.3)) { proxy.scrollTo(last,anchor:.bottom) }
                 }
             }
         }
@@ -2131,59 +2266,70 @@ struct ReaderContents:View {
         }
         .background(page)
     }
-    // 右侧章节快速定位条（对齐安卓 .tocRail：24×52 圆角灰胶囊 + 上下箭头，拖动时左侧显示章节名气泡）。
-    // 位置跟随目录真实滚动进度（scrollMetrics），列表上下滑动时同步移动；拖动则按比例定位章节并滚动列表。
-    private func rail(proxy:ScrollViewProxy)->some View {
+    // 右侧章节快速定位条（参考图：16×42 圆角灰胶囊 + 上下箭头，距右 6，拖动时左侧显示章节名气泡）。
+    // 位置按「屏幕中间实际可见的章节」映射（scrollChapter，由每章行 frame 偏好实时计算），
+    // 列表上下滑动时同步移动；拖动定位条时跟手并滚动到对应章节，松手后回落到实际可见章节。
+    private var railFill:Color { night ? Color(hex:0x2a333a):Color(hex:0xebebeb) }
+    private var railHair:Color { night ? Color.white.opacity(0.1):Color(hex:0xd8d8d8) }
+    private var railInk:Color { night ? Color(hex:0x94a1ad):Color(hex:0xa6a6a6) }
+    private func rail(proxy:ScrollViewProxy,viewport:CGFloat)->some View {
         let n=chapters.count
-        let cur=min(n-1,max(0,railTarget ?? current))
-        return GeometryReader { g in
-            let top:CGFloat=6
-            let trackH=max(40,g.size.height-28)
-            let maxScroll=max(1,scrollMetrics.height-g.size.height)
-            let frac=min(1,max(0,scrollMetrics.offset/maxScroll))
-            let cy=top+CGFloat(frac)*trackH
-            ZStack(alignment:.topTrailing) {
-                Color.clear.frame(width:30,height:g.size.height)
-                    .contentShape(Rectangle())
-                    .highPriorityGesture(DragGesture(minimumDistance:0,coordinateSpace:.local).onChanged { v in
-                        railActive=true
-                        let f=min(1,max(0,(v.location.y-top)/trackH))
-                        let k=min(n-1,max(0,Int((f*CGFloat(n-1)).rounded())))
-                        if railTarget != k {
-                            railTarget=k
-                            proxy.scrollTo(k,anchor:.center)
-                        }
-                    }.onEnded { _ in
-                        railActive=false
-                        railTarget=nil
-                    })
-                VStack(spacing:3) {
-                    Image(systemName:"chevron.up").font(.system(size:11,weight:.semibold))
-                    Image(systemName:"chevron.down").font(.system(size:11,weight:.semibold))
-                }.foregroundStyle(sub)
-                .frame(width:24,height:52)
-                .background(soft,in:RoundedRectangle(cornerRadius:12,style:.continuous))
-                .overlay(RoundedRectangle(cornerRadius:12,style:.continuous).stroke(night ? Color.white.opacity(0.08):Color.black.opacity(0.07),lineWidth:1))
-                .shadow(color:.black.opacity(night ? 0.25:0.1),radius:4,y:2)
-                .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topTrailing)
-                .padding(.trailing,3)
-                .offset(y:cy-26)
-                .allowsHitTesting(false)
-                if railActive {
-                    Text(chapters[cur].title).font(.system(size:12,weight:.medium)).foregroundStyle(.white)
-                        .lineLimit(1)
-                        .padding(.horizontal,11).padding(.vertical,7)
-                        .background(Color(hex:0x132234).opacity(0.91),in:RoundedRectangle(cornerRadius:9,style:.continuous))
-                        .frame(maxWidth:230,alignment:.trailing)
-                        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topTrailing)
-                        .padding(.trailing,34)
-                        .offset(y:cy-15)
-                        .allowsHitTesting(false)
-                }
+        let thumbW:CGFloat=16
+        let thumbH:CGFloat=42
+        let inset:CGFloat=7
+        let travel=max(1,viewport-2*inset-thumbH)
+        let fallback=Double(min(n-1,max(0,current)))/Double(max(1,n-1))
+        let baseFrac:CGFloat = scrollChapter.map { CGFloat(Double(min(n-1,max(0,$0)))/Double(max(1,n-1))) } ?? CGFloat(fallback)
+        let frac=min(1,max(0,railDragFrac ?? baseFrac))
+        let centerY=inset+thumbH/2+frac*travel
+        let shownIndex:Int = railDragFrac != nil ? min(n-1,max(0,railTarget ?? current)) : min(n-1,max(0,scrollChapter ?? current))
+        return ZStack(alignment:.topTrailing) {
+            Color.clear.frame(width:30,height:viewport)
+                .contentShape(Rectangle())
+                .highPriorityGesture(DragGesture(minimumDistance:0,coordinateSpace:.local).onChanged { v in
+                    railActive=true
+                    let f=min(1,max(0,(v.location.y-inset-thumbH/2)/travel))
+                    railDragFrac=f
+                    let k=min(n-1,max(0,Int((f*CGFloat(n-1)).rounded())))
+                    if railTarget != k {
+                        railTarget=k
+                        proxy.scrollTo(k,anchor:.center)
+                    }
+                }.onEnded { _ in
+                    if let t=railTarget { scrollChapter=t }
+                    railActive=false
+                    railTarget=nil
+                    railDragFrac=nil
+                })
+            VStack(spacing:9.5) {
+                RailChevron(up:true)
+                    .stroke(railInk,style:StrokeStyle(lineWidth:1.6,lineCap:.round,lineJoin:.round))
+                    .frame(width:9.5,height:5)
+                RailChevron(up:false)
+                    .stroke(railInk,style:StrokeStyle(lineWidth:1.6,lineCap:.round,lineJoin:.round))
+                    .frame(width:9.5,height:5)
             }
-            .frame(width:30,height:g.size.height)
+            .frame(width:thumbW,height:thumbH)
+            .background(railFill,in:RoundedRectangle(cornerRadius:8,style:.continuous))
+            .overlay(RoundedRectangle(cornerRadius:8,style:.continuous).stroke(railHair,lineWidth:1))
+            .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topTrailing)
+            .padding(.trailing,6)
+            .offset(y:centerY-thumbH/2)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            if railActive {
+                Text(chapters[shownIndex].title).font(.system(size:12,weight:.medium)).foregroundStyle(.white)
+                    .lineLimit(1)
+                    .padding(.horizontal,11).padding(.vertical,7)
+                    .background(Color(hex:0x132234).opacity(0.91),in:RoundedRectangle(cornerRadius:9,style:.continuous))
+                    .frame(maxWidth:230,alignment:.trailing)
+                    .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topTrailing)
+                    .padding(.trailing,36)
+                    .offset(y:centerY-15)
+                    .allowsHitTesting(false)
+            }
         }
-        .frame(width:30)
+        .frame(width:30,height:viewport)
     }
 }
 #if os(iOS)
