@@ -147,6 +147,8 @@ struct Home:View {
             }
         }
         .tint(.accentInk)
+        // 从系统「分享 → 阅读 / 其他应用打开」或文件 App 打开书籍时接收文件 URL 并导入书架
+        .onOpenURL { url in openIncoming(url) }
         .overlay { if library.busy { ImportStatus(message:library.importStatus).transition(.opacity) } }
         .animation(.linear(duration:0.32), value:library.busy)
         .preferredColorScheme(mode.scheme)
@@ -182,6 +184,16 @@ struct Home:View {
         #else
         importFolder=folder;importing=true
         #endif
+    }
+    // 外部应用通过文档类型（CFBundleDocumentTypes）把文件交给阅读：立即开始安全作用域访问，
+    // 再复用书架导入流程（导入成功会自动打开书籍；文件夹则走文件夹导入）。
+    @MainActor private func openIncoming(_ url:URL) {
+        let scoped=url.startAccessingSecurityScopedResource()
+        Task { @MainActor in
+            let dir=(try? url.resourceValues(forKeys:[.isDirectoryKey]).isDirectory) ?? false
+            if dir { await library.importFolder(url) } else { await library.importBook(url) }
+            if scoped { url.stopAccessingSecurityScopedResource() }
+        }
     }
     @MainActor private func startImport(_ url:URL,folder:Bool) {
         // 等文件选择器收起再开始导入，否则导入失败的提示会被正在消失的弹层吞掉。
