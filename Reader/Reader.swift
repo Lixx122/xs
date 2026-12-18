@@ -24,6 +24,27 @@ private struct CrossTurn: Equatable {
     var dir = 0
     var u = 0.0
 }
+// 阅读页左缘右滑退出的整页位移（0…1）：单独放可观察对象里，拖动时只刷新位移修饰器，不重算整个阅读页
+@Observable final class EdgeExitState {
+    var x: CGFloat = 0
+}
+// 固定底层之上的整页舞台：按 EdgeExitState.x 右移并带左缘阴影
+private struct EdgeSlideModifier: ViewModifier {
+    let swipe: EdgeExitState
+    let width: CGFloat
+    func body(content: Content) -> some View {
+        content
+            .offset(x: swipe.x*max(1,width))
+            .overlay(alignment:.leading) {
+                if swipe.x > 0.001 {
+                    LinearGradient(colors:[Color.black.opacity(0.18*Double(min(1,swipe.x))),Color.black.opacity(0)],startPoint:.leading,endPoint:.trailing)
+                        .frame(width:14)
+                        .offset(x:-14)
+                        .allowsHitTesting(false)
+                }
+            }
+    }
+}
 // 页面几何（对齐安卓 applyHeadFoot + 整屏翻页舞台）：
 // 每一页都是一张铺满整屏的纸，页眉／正文／页脚按各自位置摆在纸面里，翻页时整张纸一起移动。
 struct PageMetrics {
@@ -108,7 +129,7 @@ struct Reader:View {
     @State private var swipeRev: CGFloat = 0
     @State private var swipeLastX: CGFloat = 0
     // 阅读页左缘右滑退出：整页跟手右移进度（0…1）、速度采样与松手动画序号
-    @State private var edgeExit: CGFloat = 0
+    @State private var edgeSwipe=EdgeExitState()
     @State private var edgeExitDrag = false
     @State private var edgeExitAnimating = false
     @State private var edgeExitSeq = 0
@@ -277,15 +298,7 @@ struct Reader:View {
                     .transition(.move(edge:.trailing))
             }
             }
-            .offset(x: edgeExit*max(1,paperSize.width))
-            .overlay(alignment:.leading) {
-                if edgeExit > 0.001 {
-                    LinearGradient(colors:[Color.black.opacity(0.18*Double(min(1,edgeExit))),Color.black.opacity(0)],startPoint:.leading,endPoint:.trailing)
-                        .frame(width:14)
-                        .offset(x:-14)
-                        .allowsHitTesting(false)
-                }
-            }
+            .modifier(EdgeSlideModifier(swipe:edgeSwipe,width:paperSize.width))
         }.coordinateSpace(name:"readerStage")
         .foregroundStyle(style.ink).buttonStyle(.plain).tint(.accentInk)
         #if os(iOS)
@@ -590,12 +603,12 @@ struct Reader:View {
                                 }
                                 edgeExitLastX=v.location.x
                                 edgeExitLastAt=now
-                                edgeExit=min(1,max(0,d.width/w))
+                                edgeSwipe.x=min(1,max(0,d.width/w))
                                 return
                             }
                             if coverBusy { return }
                             let vertical=turnStyle == .vertical
-                            if !vertical,!edgeExitAnimating,!pullDrag,!swipeDragging,edgeExit == 0,
+                            if !vertical,!edgeExitAnimating,!pullDrag,!swipeDragging,edgeSwipe.x == 0,
                                !controls,panel == nil,!searching,!contentsOpen,
                                v.startLocation.x <= 26,d.width > 0,abs(d.width) > abs(d.height)*1.15,
                                turn.dir == 0,ahead == 0 {
@@ -605,7 +618,7 @@ struct Reader:View {
                                 edgeExitLastAt=Date()
                                 edgeExitVel=0
                                 lift=0
-                                edgeExit=min(1,max(0,d.width/max(1,paperSize.width)))
+                                edgeSwipe.x=min(1,max(0,d.width/max(1,paperSize.width)))
                                 return
                             }
                             if vertical {
@@ -773,7 +786,7 @@ struct Reader:View {
     // 阅读页左缘右滑退出松手：慢速拖动超过约 1/5 屏宽或快速轻扫就滑出关闭，否则柔和回弹
     private func endEdgeExit() {
         edgeExitDrag=false
-        let p=min(1,max(0,edgeExit))
+        let p=min(1,max(0,edgeSwipe.x))
         let vel=edgeExitVel
         edgeExitVel=0
         edgeExitSeq += 1
@@ -783,7 +796,7 @@ struct Reader:View {
         if commit {
             let dur=max(0.08,0.24*Double(max(0,1-p)))
             withAnimation(.linear(duration:dur),completionCriteria:.removed) {
-                edgeExit=1
+                edgeSwipe.x=1
             } completion: {
                 DispatchQueue.main.async {
                     guard token == edgeExitSeq else { return }
@@ -793,11 +806,11 @@ struct Reader:View {
             }
         } else {
             withAnimation(.timingCurve(0.3,0,0.2,1,duration:0.22),completionCriteria:.removed) {
-                edgeExit=0
+                edgeSwipe.x=0
             } completion: {
                 DispatchQueue.main.async {
                     guard token == edgeExitSeq else { return }
-                    edgeExit=0
+                    edgeSwipe.x=0
                     edgeExitAnimating=false
                 }
             }
