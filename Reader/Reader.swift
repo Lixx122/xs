@@ -255,6 +255,7 @@ struct Reader:View {
             }.animation(.linear(duration:0.36), value:hasRead)
                 .animation(.linear(duration:0.36), value:hint)
                 .animation(.linear(duration:0.36), value:exitToast)
+                .zIndex(4)
             if pinned && !controls && ready && lift==0 {
                 VStack { navigation;Spacer() }.zIndex(1)
             }
@@ -931,6 +932,8 @@ struct Reader:View {
         ready && !controls && lift==0 && panel == nil && !searching && !contentsOpen && !pinned && error == nil && pageMark != nil
     }
     private var ribbonLayer:some View {
+        // 红标隐藏时不能只靠 offset(-46)：全屏弹出/收起的转场中，整页尚未盖满屏幕时，
+        // 隐藏态红标会画到页面上方、浮在书架上，看起来像“没书签也乱标”。同时用 opacity 彻底隐藏。
         GeometryReader { _ in
             RibbonShape()
                 .fill(Color(hex:0xd23e3c))
@@ -939,6 +942,7 @@ struct Reader:View {
                 .frame(maxWidth:.infinity,alignment:.trailing)
                 .padding(.trailing,46)
                 .offset(y:ribbonShown ? 0:-46)
+                .opacity(ribbonShown ? 1:0)
                 .animation(ribbonShown ? .timingCurve(0.22,1.18,0.36,1,duration:0.44):.linear(duration:0.28),value:ribbonShown)
         }.ignoresSafeArea()
         .allowsHitTesting(false)
@@ -1090,7 +1094,9 @@ struct Reader:View {
         .animation(.linear(duration:0.34), value:lift)
     }
     func note(_ text:String)->some View {
-        VStack { Spacer(); Text(text).font(.system(size:13)).foregroundStyle(.white).padding(.horizontal,19).padding(.vertical,11).background(Color(hex:0x132234).opacity(0.91),in:Capsule()).padding(.bottom,106) }
+        // 菜单打开时底部面板约占 safeBottom+122pt：提示条上移到面板上方，避免被面板遮住
+        let bottom:CGFloat = controls ? 134+safeInsets.bottom:106
+        return VStack { Spacer(); Text(text).font(.system(size:13)).foregroundStyle(.white).padding(.horizontal,19).padding(.vertical,11).background(Color(hex:0x132234).opacity(0.91),in:Capsule()).padding(.bottom,bottom) }
             .allowsHitTesting(false)
             .transition(.opacity.combined(with:.move(edge:.bottom)))
     }
@@ -2077,6 +2083,7 @@ struct ReaderContents:View {
         }
         .foregroundStyle(fg)
         .ignoresSafeArea()
+        .coordinateSpace(name:"tocStage")
     }
     // 顶栏（对齐安卓 .tocBar）：左返回 38px 圆形图标，中间「目录 / 书签」17px 半粗 + 红下划线，右「去底部」
     private var header:some View {
@@ -2147,8 +2154,10 @@ struct ReaderContents:View {
         }
     }
     // 列表区横向跟手手势：覆盖式切页签 + 目录页左边缘右滑退出目录（对齐安卓 toc 拖动阈值/动画）
+    // 手势坐标使用固定外层 tocStage：目录整页跟手右移时 translation 仍按手指真实位移计算，
+    // 不再因为子视图连同坐标空间一起移动而左右抖动/来回跳。
     private func contentGesture(width W:CGFloat)->some Gesture {
-        DragGesture(minimumDistance:9,coordinateSpace:.local)
+        DragGesture(minimumDistance:9,coordinateSpace:.named("tocStage"))
             .onChanged { v in contentDragChanged(v,width:W) }
             .onEnded { v in contentDragEnded(v,width:W) }
     }
