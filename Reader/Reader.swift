@@ -87,6 +87,8 @@ struct Reader:View {
     // 连点时当前动画窗口外的点击先排队（不丢点击）：等当前页落地后按队列顺序接着翻，
     // 预挂页仍保持当前页 ±2，不会因为连点临时创建大量整页纹理导致掉帧。
     @State private var pendingTurns:[Int] = []
+    // 上一次轻点时间：用于识别连点节奏，连点时缩短单页动画时长（快速跟手、不留长尾巴）
+    @State private var lastTapAt = Date.distantPast
     // 从菜单里切换章节后，短时间内锁住菜单：切换瞬间的误触不会把菜单关掉，可以连续切章。
     @State private var menuLockUntil = Date.distantPast
     private var menuLocked:Bool { Date() < menuLockUntil }
@@ -1227,13 +1229,14 @@ struct Reader:View {
         let toPage=delta<0 ? next.ranges.count-1:0
         return CrossTurn(to:target,toPage:toPage,direction:delta)
     }
-    // 连点续接（仅限预挂的当前页 ±2，不新建整页视图）：从当前进度继续匀速滑到下一目标
-    private func joinCover(_ delta:Int) {
+    // 连点续接（仅限预挂的当前页 ±2，不新建整页视图）：从当前进度快速滑到下一目标。
+    // duration 由连点节奏给（约 150ms），手指还在点时就翻完，不在松手后继续排队翻页。
+    private func joinCover(_ delta:Int,duration:Double) {
         guard let pages, ahead != 0 else { return }
         let next=ahead+delta
-        guard abs(next) <= 2, pages.ranges.indices.contains(page+next) else { queuePendingTurn(delta); return }
+        guard abs(next) <= 2, pages.ranges.indices.contains(page+next) else { return }
         let cur=min(Double(abs(ahead)),max(0,presentedAhead()))
-        let span=settleSpan(Double(abs(next))-cur)
+        let span=max(0.08,duration)
         aheadFrom=cur;aheadAt=Date();aheadSpan=span;ahead=next
         aheadToken+=1
         let token=aheadToken
@@ -1244,51 +1247,51 @@ struct Reader:View {
         }
     }
     private func queuePendingTurn(_ delta:Int) {
-        if pendingTurns.count < 40 { pendingTurns.append(delta) }
+        if pendingTurns.count < 12 { pendingTurns.append(delta) }
     }
-    // 平滑模式轻点总入口：每个点击都不会被丢弃——能并入当前平移就并入，否则排队；
-    // 当前页落地后立即接续（见 drainPendingTurns），连点再快也按点击次数翻页。
-    private func smoothTurnRequest(_ delta:Int) {
+    private func startFromSettled(_ delta:Int,duration:Double) {
         guard let pages else { return }
-        if coverBusy || cross != nil {
-            queuePendingTurn(delta); return
-        }
-        if ahead != 0 {
-            let curDir = ahead > 0 ? 1:-1
-            if curDir == delta {
-                if abs(ahead) < 2 && pages.ranges.indices.contains(page+ahead+delta) {
-                    joinCover(delta)
-                } else {
-                    queuePendingTurn(delta)
-                }
-                return
-            }
-            // 反向点击：先把当前翻页直接落地，取消排队，再从新页反向翻
-            pendingTurns.removeAll()
-            finishCoverNow()
-            guard let now = self.pages else { return }
-            if now.ranges.indices.contains(page+delta) {
-                _ = startCoverCommit(delta,p0:0)
-            } else if chapters.indices.contains(index+delta) {
-                startChapterCover(delta)
-            } else {
-                hint = delta>0 ? "全书完":"已是第一页"
-            }
-            return
-        }
-        if turn.dir != 0 {
-            // 回弹动画进行中：先记下，回弹结束后立刻翻
-            queuePendingTurn(delta); return
-        }
         if pages.ranges.indices.contains(page+delta) {
-            _ = startCoverCommit(delta,p0:0)
+            _ = startCoverCommit(delta,p0:0,duration:duration)
         } else if chapters.indices.contains(index+delta) {
             startChapterCover(delta)
         } else {
             hint = delta>0 ? "全书完":"已是第一页"
         }
     }
-    // 平滑模式跨章整页覆盖（旧页滑出/上一章末页滑入）；完成后落地并在就绪时继续处理排队的点击
+    // 点按翻页入口（即时跟手、不堆积尾巴）：
+    // - 普通单点：默认时长整页滑出；
+    // - 连点（距上次点击不到一次动画时长+余量）：单页动画压缩到约 140-150ms；
+    // - 预挂 ±2 用完 / 要跨章：立即落地当前目标并同步响应本次点击，不再排队等松手后慢慢翻。
+    private func smoothTurnRequest(_ delta:Int) {
+        let now=Date()
+        let rapid=now.timeIntervalSince(lastTapAt) < max(0.32,turnDuration+0.03)
+        lastTapAt=now
+        if coverBusy || cross != nil {
+            queuePendingTurn(delta); return
+        }
+        if ahead != 0 {
+            let curDir = ahead > 0 ? 1:-1
+            if curDir == delta {
+                if abs(ahead) < 2, let pages, pages.ranges.indices.contains(page+ahead+delta) {
+                    joinCover(delta,duration:rapid ? 0.15:0.16)
+                } else {
+                    finishCoverNow()
+                    startFromSettled(delta,duration:rapid ? 0.14:0.18)
+                }
+            } else {
+                // 反向点击：先落地当前目标，再从新页反向翻
+                pendingTurns.removeAll()
+                finishCoverNow()
+                startFromSettled(delta,duration:rapid ? 0.14:0.18)
+            }
+            return
+        }
+        // 回弹动画中点击：直接停止回弹并立即响应
+        if turn.dir != 0 { resetCoverImmediate() }
+        startFromSettled(delta,duration:rapid ? 0.14:turnDuration)
+    }
+    // 平滑模式跨章整页覆盖；连点时缩短跨章时长，完成后继续处理少量排队点击
     private func startChapterCover(_ delta:Int) {
         guard let next=crossReady(delta), paperSize.width>0 else {
             resetCoverImmediate()
@@ -1297,12 +1300,14 @@ struct Reader:View {
             return
         }
         let width=paperSize.width
+        let rapid=Date().timeIntervalSince(lastTapAt) < 0.4
+        let duration=rapid ? min(turnDuration,0.18):turnDuration
         resetCoverImmediate()
         coverBusy=true
         cross=next
         crossOffset=0
         DispatchQueue.main.async {
-            withAnimation(.linear(duration:turnDuration), completionCriteria:.removed) {
+            withAnimation(.linear(duration:duration), completionCriteria:.removed) {
                 crossOffset = -CGFloat(delta)*width
             } completion: {
                 DispatchQueue.main.async {
@@ -1315,13 +1320,12 @@ struct Reader:View {
             }
         }
     }
-    // 落地后接续排队点击：连续点得越快，后续单页用更短时长（130~180ms/页）追赶，避免越点越拖
+    // 跨章/回弹期间暂存的少量点击：落地后快速接续（100-140ms/页），不拖长尾巴
     private func drainPendingTurns() {
         guard smoothTurn, !pendingTurns.isEmpty, cross == nil, !coverBusy, turn.dir == 0, ahead == 0 else { return }
         guard ready, error == nil, pages != nil else { return }
         let delta=pendingTurns.removeFirst()
-        let fast = !pendingTurns.isEmpty
-        let span:Double? = fast ? (pendingTurns.count >= 2 ? 0.13:0.18) : nil
+        let span:Double=pendingTurns.count >= 2 ? 0.10:0.14
         DispatchQueue.main.async {
             guard self.smoothTurn, self.cross == nil, !self.coverBusy, self.turn.dir == 0, self.ahead == 0,
                   self.ready, self.error == nil, let pg=self.pages else {
@@ -2176,6 +2180,7 @@ struct ReaderContents:View {
                     }
                     .padding(.leading,20).padding(.trailing,46)
                 }
+                .scrollIndicators(.hidden)
                 .coordinateSpace(name:"tocScroll")
                 .onPreferenceChange(TOCRowFramesKey.self) { frames in
                     guard tocCentered, !railActive, viewport>0, !frames.isEmpty else { return }
@@ -2251,6 +2256,7 @@ struct ReaderContents:View {
                     .padding(.leading,20).padding(.trailing,46).padding(.bottom,8)
                 }
             }
+            .scrollIndicators(.hidden)
             .onChange(of:bookmarks) { _,_ in
                 guard bookmarks,!marks.isEmpty else { return }
                 DispatchQueue.main.async { proxy.scrollTo(0,anchor:.top) }
