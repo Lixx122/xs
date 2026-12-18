@@ -101,14 +101,20 @@ struct Reader:View {
     @State private var wallpaper = PageWallpaper()
     @State private var previousPaper = Paper.white
     @State private var hint = ""
-    // 「从屏幕底部上滑可退出阅读」一次性提示（每次启动应用提示一次）
+    // 「从屏幕左边缘右滑可退出阅读」一次性提示（每次启动应用提示一次）
     @State private var exitToast = false
-    // 横向拖动翻页：是否正按住拖动、沿翻页方向的反向累计位移、上一次手指横坐标；底部上滑退出进度
+    // 横向拖动翻页：是否正按住拖动、沿翻页方向的反向累计位移、上一次手指横坐标
     @State private var swipeDragging = false
     @State private var swipeRev: CGFloat = 0
     @State private var swipeLastX: CGFloat = 0
-    @State private var exitDrag = false
-    @State private var exitPull: CGFloat = 0
+    // 阅读页左缘右滑退出：整页跟手右移进度（0…1）、速度采样与松手动画序号
+    @State private var edgeExit: CGFloat = 0
+    @State private var edgeExitDrag = false
+    @State private var edgeExitAnimating = false
+    @State private var edgeExitSeq = 0
+    @State private var edgeExitVel: CGFloat = 0
+    @State private var edgeExitLastX: CGFloat = 0
+    @State private var edgeExitLastAt = Date()
     // 正文向下拖动添加/移除书签（对齐安卓 axis='pull'）：下拉进度与是否正在下拉；目录/书签整页开关
     @State private var pullDrag = false
     @State private var pullMark: CGFloat = 0
@@ -175,8 +181,10 @@ struct Reader:View {
     }
     var body:some View {
         ZStack {
+            // 固定纸面底层：左缘右滑退出时正文整页向右滑走，底层留在原地
             ReadingBackground(style:style,wallpaper:wallpaper).ignoresSafeArea()
                 .task { await wallpaper.restore() }
+            ZStack {
             // 仿真翻页时 paperView 仍保持挂载（负责排版与相邻章预取任务），仅隐藏，由整页卷页层覆盖显示
             paperView.opacity(curling && ready ? 0:1).allowsHitTesting(!(curling && ready))
             #if os(iOS)
@@ -219,7 +227,7 @@ struct Reader:View {
                     note(hint).id(hint).task { try? await Task.sleep(for:.seconds(1.3)); if !Task.isCancelled { hint = "" } }
                 }
                 if exitToast {
-                    note("从屏幕底部上滑可退出阅读")
+                    note("从屏幕左边缘右滑可退出阅读")
                 }
             }.animation(.linear(duration:0.36), value:hasRead)
                 .animation(.linear(duration:0.36), value:hint)
@@ -228,17 +236,6 @@ struct Reader:View {
                 VStack { navigation;Spacer() }.zIndex(1)
             }
             menuLayer.zIndex(2)
-            // 底部上滑退出阅读：跟手出现的白色胶囊提示（描边，滑过阈值变蓝）
-            if exitPull > 0 {
-                GeometryReader { geo in
-                    VStack(spacing:0) {
-                        Spacer(minLength:0)
-                        exitHint
-                            .padding(.bottom,18+safeInsets.bottom)
-                            .offset(y:64*(1-exitPull))
-                    }.frame(width:geo.size.width,height:geo.size.height)
-                }.ignoresSafeArea().zIndex(2).allowsHitTesting(false)
-            }
             // 正文向下拖动添加/移除书签：顶部跟手出现的白色胶囊提示（对齐安卓 #pullMark）
             if pullMark > 0 {
                 GeometryReader { geo in
@@ -279,7 +276,18 @@ struct Reader:View {
                     .zIndex(8)
                     .transition(.move(edge:.trailing))
             }
-        }.foregroundStyle(style.ink).buttonStyle(.plain).tint(.accentInk)
+            }
+            .offset(x: edgeExit*max(1,paperSize.width))
+            .overlay(alignment:.leading) {
+                if edgeExit > 0.001 {
+                    LinearGradient(colors:[Color.black.opacity(0.18*Double(min(1,edgeExit))),Color.black.opacity(0)],startPoint:.leading,endPoint:.trailing)
+                        .frame(width:14)
+                        .offset(x:-14)
+                        .allowsHitTesting(false)
+                }
+            }
+        }.coordinateSpace(name:"readerStage")
+        .foregroundStyle(style.ink).buttonStyle(.plain).tint(.accentInk)
         #if os(iOS)
         // 状态栏：开启「隐藏系统状态栏」时只在正文静读隐藏，呼出菜单/目录/设置/搜索时显示
         .statusBarHidden(hideStatus && !controls && panel == nil && !searching && !contentsOpen)
@@ -300,7 +308,7 @@ struct Reader:View {
             }
         }
         .onDisappear { library.flushPosition() }
-        // 首次打开书籍（每次启动应用一次）：排版就绪后延迟约 0.85 秒提示「从屏幕底部上滑可退出阅读」
+        // 首次打开书籍（每次启动应用一次）：排版就绪后延迟约 0.85 秒提示「从屏幕左边缘右滑可退出阅读」
         .task(id:ready) {
             guard ready, !Self.exitHintShown else { return }
             try? await Task.sleep(for:.milliseconds(850))
@@ -419,26 +427,6 @@ struct Reader:View {
         }.foregroundStyle(style.ink.opacity(0.5))
             .frame(maxWidth:.infinity,alignment:.leading)
             .frame(height:30).allowsHitTesting(false)
-    }
-    // 底部上滑退出的跟手提示胶囊（白底 + 1px 描边 #b9c3cf；夜间深色胶囊 + 浅色描边；滑过阈值变蓝）
-    private var exitHint:some View {
-        let hot=exitPull>=1
-        let night=style.paper == .night
-        let blue=Color(hex:night ? 0x89bbff:0x2368cc)
-        let ink=Color(hex:night ? 0xe2ebe9:0x172231)
-        return HStack(spacing:6) {
-            ExitArrow()
-                .stroke(blue,style:StrokeStyle(lineWidth:18*1.9/24,lineCap:.round,lineJoin:.round))
-                .frame(width:18,height:18)
-            Text(hot ? "松手返回书架":"继续上滑退出阅读")
-                .font(.system(size:13,weight:.medium))
-                .foregroundStyle(hot ? blue:ink)
-                .lineLimit(1)
-        }
-        .padding(.horizontal,16).padding(.vertical,9)
-        .background(Capsule().fill(night ? Color(hex:0x24262a):Color.white))
-        .overlay(Capsule().strokeBorder(night ? Color.white.opacity(0.22):Color(hex:0xb9c3cf),lineWidth:1))
-        .shadow(color:.black.opacity(night ? 0.4:0.15),radius:10,y:6)
     }
     // 正文向下拖动添加/移除书签的跟手提示（对齐安卓 #pullMark：白底胶囊 + 红色书签图标，到阈值文字变红）
     private var pullHint:some View {
@@ -588,10 +576,38 @@ struct Reader:View {
                                 turn(bothNext || p.x > g.size.width/2 ? 1:-1)
                             }
                         }
-                        .gesture(DragGesture(minimumDistance:10).onChanged { v in
-                            if coverBusy { return }
+                        // 手势坐标挂在固定外层舞台：整页右移时 translation 仍按手指真实位移计算，不抖动
+                        .gesture(DragGesture(minimumDistance:10,coordinateSpace:.named("readerStage")).onChanged { v in
                             let d = v.translation
+                            // 阅读页左边缘向右滑退出：整页跟手右移（优先于翻页/纵向手势）
+                            if edgeExitDrag {
+                                let w=max(1,paperSize.width)
+                                let now=Date()
+                                let dt=now.timeIntervalSince(edgeExitLastAt)
+                                if dt > 0.001 {
+                                    let sample=(v.location.x-edgeExitLastX)/CGFloat(dt)
+                                    edgeExitVel = edgeExitVel*0.5 + sample*0.5
+                                }
+                                edgeExitLastX=v.location.x
+                                edgeExitLastAt=now
+                                edgeExit=min(1,max(0,d.width/w))
+                                return
+                            }
+                            if coverBusy { return }
                             let vertical=turnStyle == .vertical
+                            if !vertical,!edgeExitAnimating,!pullDrag,!swipeDragging,edgeExit == 0,
+                               !controls,panel == nil,!searching,!contentsOpen,
+                               v.startLocation.x <= 26,d.width > 0,abs(d.width) > abs(d.height)*1.15,
+                               turn.dir == 0,ahead == 0 {
+                                edgeExitDrag=true
+                                edgeExitSeq += 1
+                                edgeExitLastX=v.startLocation.x
+                                edgeExitLastAt=Date()
+                                edgeExitVel=0
+                                lift=0
+                                edgeExit=min(1,max(0,d.width/max(1,paperSize.width)))
+                                return
+                            }
                             if vertical {
                                 guard abs(d.height) >= abs(d.width) else { return }
                                 let distance=d.height
@@ -602,11 +618,6 @@ struct Reader:View {
                                     drag = distance*(blocked ? 0.17:1)
                                 }
                                 lift=0
-                                return
-                            }
-                            // 底部上滑退出阅读：起点在屏幕下半区（55% 以下）、纵向明显占优
-                            if exitDrag {
-                                exitPull=min(1,max(0,-d.height/92))
                                 return
                             }
                             // 正文向下拖动添加/移除书签：起点在屏高 32% 以下、向下且纵向占优（对齐安卓 axis='pull'）
@@ -622,12 +633,6 @@ struct Reader:View {
                                 if step<0 { swipeRev += -step }
                                 swipeLastX=curX
                                 updateSwipe(d.width)
-                                return
-                            }
-                            if d.height < 0 && abs(d.height) > abs(d.width)*1.3 && v.startLocation.y > g.size.height*0.55 {
-                                exitDrag=true
-                                exitPull=min(1,max(0,-d.height/92))
-                                lift=0
                                 return
                             }
                             if abs(d.width) >= abs(d.height) {
@@ -654,15 +659,14 @@ struct Reader:View {
                             // 其余纵向拖动：不再跟手淡入菜单（安卓松手后才整条滑入）
                             lift=0
                         }.onEnded { v in
-                            let actual=v.translation
-                            hasRead=true
-                            // 上滑退出：松手时上滑不超过约 78px 则回弹取消
-                            if exitDrag {
-                                exitDrag=false
-                                exitPull=0
-                                if actual.height <= -78 { exitReader() }
+                            // 左缘右滑退出：松手后按拖动比例/速度滑出或回弹
+                            if edgeExitDrag {
+                                hasRead=true
+                                endEdgeExit()
                                 return
                             }
+                            let actual=v.translation
+                            hasRead=true
                             // 下拉书签：滑到约 78px 松手才切换书签，否则回弹取消
                             if pullDrag {
                                 pullDrag=false
@@ -723,9 +727,8 @@ struct Reader:View {
                             if turnStyle == .vertical {
                                 if abs(d.height)>abs(d.width) && abs(d.height)>58 { turn(d.height<0 ? 1:-1) }
                             } else if abs(d.height)>abs(d.width) {
-                                // 对齐安卓：非退出手势里的上滑（>52px）打开菜单；顶部 32% 内下滑（>88px）退出阅读
+                                // 对齐安卓：非退出手势里的上滑（>52px）打开菜单
                                 if actual.height < -52 { withAnimation(.linear(duration:0.34)) { controls=true } }
-                                else if actual.height > 88 && v.startLocation.y <= g.size.height*0.32 { exitReader() }
                             } else if abs(d.width)>44 {
                                 // 进行中的整页平移不被打断（上面的 smooth 分支已处理完正常拖动）
                                 if smooth && turn.dir != 0 { return }
@@ -766,6 +769,39 @@ struct Reader:View {
         // 不设橡皮筋阻力：整页跟随手指；书首/书末只允许很小的位移
         let raw = -distance*CGFloat(dir)/w
         turn.u = Double(min(1,max(0, blocked ? raw*0.17:raw)))
+    }
+    // 阅读页左缘右滑退出松手：慢速拖动超过约 1/5 屏宽或快速轻扫就滑出关闭，否则柔和回弹
+    private func endEdgeExit() {
+        edgeExitDrag=false
+        let p=min(1,max(0,edgeExit))
+        let vel=edgeExitVel
+        edgeExitVel=0
+        edgeExitSeq += 1
+        let token=edgeExitSeq
+        edgeExitAnimating=true
+        let commit = p > 0.2 || (vel > 460 && p > 0.06)
+        if commit {
+            let dur=max(0.08,0.24*Double(max(0,1-p)))
+            withAnimation(.linear(duration:dur),completionCriteria:.removed) {
+                edgeExit=1
+            } completion: {
+                DispatchQueue.main.async {
+                    guard token == edgeExitSeq else { return }
+                    edgeExitAnimating=false
+                    exitReader()
+                }
+            }
+        } else {
+            withAnimation(.timingCurve(0.3,0,0.2,1,duration:0.22),completionCriteria:.removed) {
+                edgeExit=0
+            } completion: {
+                DispatchQueue.main.async {
+                    guard token == edgeExitSeq else { return }
+                    edgeExit=0
+                    edgeExitAnimating=false
+                }
+            }
+        }
     }
     private var navigation:some View {
         HStack(spacing:8) {
@@ -1557,17 +1593,6 @@ private struct RailChevron:Shape {
         return p
     }
 }
-// 上滑退出提示里的向上箭头：24 网格（M12 19 V5 M6 11 L12 5 L18 11）
-
-private struct ExitArrow:Shape {
-    func path(in rect:CGRect)->Path {
-        func p(_ x:CGFloat,_ y:CGFloat)->CGPoint { CGPoint(x:rect.minX+rect.width*x/24,y:rect.minY+rect.height*y/24) }
-        var path=Path()
-        path.move(to:p(12,19));path.addLine(to:p(12,5))
-        path.move(to:p(6,11));path.addLine(to:p(12,5));path.addLine(to:p(18,11))
-        return path
-    }
-}
 // 单张纸（平滑覆盖翻页用）：只有这一层读取 turn.u / turn.dir。
 // 拖动时 turn.u 逐帧变化只刷新 CoverPage 与其下方的 Animatable 修饰器，不会让整个 Reader.body 重算；
 // 静态纸面先 drawingGroup 成纹理，移动时只平移同位图，滑动更跟手、少掉帧。
@@ -2108,11 +2133,12 @@ struct ReaderContents:View {
         let token=dragSeq
         if mode == 3 {
             let p=min(1,max(0,exitDrag))
-            let commit = p > 0.34 || (vel > 420 && dist > 26)
+            // 慢速从左侧右滑退出：拖过约 1/5 屏宽就滑出关闭，避免在 1/3 附近临界弹回造成跳动
+            let commit = p > 0.18 || (vel > 300 && dist > 20)
             exitAnimating=true
             if commit {
-                // 安卓 tocOut：0.36s linear 整页向右滑出
-                let dur=max(0.08,0.36*(1-p))
+                // 整页向右滑出：按剩余距离匀速滑完再关闭目录
+                let dur=max(0.1,0.3*(1-p))
                 withAnimation(.linear(duration:dur), completionCriteria:.removed) {
                     exitDrag=1
                 } completion: {
@@ -2123,7 +2149,7 @@ struct ReaderContents:View {
                     }
                 }
             } else {
-                withAnimation(.timingCurve(0.3,0,0.2,1,duration:0.2), completionCriteria:.removed) {
+                withAnimation(.timingCurve(0.32,0,0.2,1,duration:0.24), completionCriteria:.removed) {
                     exitDrag=0
                 } completion: {
                     DispatchQueue.main.async {
@@ -2203,6 +2229,7 @@ struct ReaderContents:View {
                     .padding(.leading,20).padding(.trailing,46)
                 }
                 .scrollIndicators(.hidden)
+                .scrollDisabled(dragMode == 1 || dragMode == 2 || dragMode == 3)
                 .coordinateSpace(name:"tocScroll")
                 .onPreferenceChange(TOCRowFramesKey.self) { frames in
                     guard tocCentered, !railActive, viewport>0, !frames.isEmpty else { return }
@@ -2279,6 +2306,7 @@ struct ReaderContents:View {
                 }
             }
             .scrollIndicators(.hidden)
+            .scrollDisabled(dragMode == 1 || dragMode == 2 || dragMode == 3)
             .onChange(of:bookmarks) { _,_ in
                 guard bookmarks,!marks.isEmpty else { return }
                 DispatchQueue.main.async { proxy.scrollTo(0,anchor:.top) }
