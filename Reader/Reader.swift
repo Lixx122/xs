@@ -295,6 +295,7 @@ struct Reader:View {
         .onChange(of:ready) { _,value in
             if value {
                 menuLockUntil = Date().addingTimeInterval(0.25)
+                auditMarks()
                 drainPendingTurns()
             }
         }
@@ -1004,9 +1005,30 @@ struct Reader:View {
     private var pageMark:PageMark? {
         if fixed { return marks.first { $0.chapter==index } }
         guard let pages,pages.ranges.indices.contains(page) else { return nil }
+        // 严格校验书签落点属于当前页的字符区间：旧/损坏书签的 offset 越界时 page(for:) 会兜底到
+        // 第一页或最后一页，导致没书签的页面误亮红标；这里不再用兜底映射。
+        let r=pages.ranges[page]
+        let lo=r.location
+        let hi=r.location+r.length
+        let len=pages.content.length
         return marks.first { mark in
-            mark.position(in:chapters,book:book)==index && pages.page(for:mark.offset)==page
+            mark.position(in:chapters,book:book)==index &&
+                mark.offset>=0 && mark.offset<len &&
+                mark.offset>=lo && mark.offset<hi
         }
+    }
+    // 章节排版就绪后清理该章 offset 已越界的失效书签（例如旧版本/章节内容变化留下的坏书签），
+    // 避免它们一直让首/末页显示书签红标。
+    private func auditMarks() {
+        guard let pages else { return }
+        let len=pages.content.length
+        let bad=marks.filter { mark in
+            mark.position(in:chapters,book:book)==index && (mark.offset<0 || mark.offset>=len)
+        }
+        guard !bad.isEmpty else { return }
+        let ids=Set(bad.map(\.id))
+        withAnimation(.easeOut(duration:0.18)) { marks.removeAll { ids.contains($0.id) } }
+        persistMarks()
     }
     private var bookmarkButton:some View {
         let saved=pageMark != nil
