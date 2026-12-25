@@ -620,7 +620,7 @@ struct Shelf: View {
         .sheet(isPresented:$settingsOpen) {
             ShelfSettingsSheet(wall:$wallMode,mode:$mode,order:$order)
                 #if os(iOS)
-                .presentationDetents([.height(420)])
+                .presentationDetents([.height(480)])
                 .presentationDragIndicator(.visible)
                 #endif
         }
@@ -648,7 +648,9 @@ private struct ShelfSettingsSheet:View {
     @Environment(Library.self) private var library
     @Environment(\.dismiss) private var dismiss
     @State private var showCovers=false
+    @State private var showClean=false
     private var missingCount:Int { library.state.books.filter { $0.coverFile == nil }.count }
+    private var keywordCount:Int { TitleClean.keywords.count }
     private var appearance:Binding<AppAppearance> {
         Binding(get:{ mode },set:{ choice in
             UserDefaults.standard.removeObject(forKey:"reader.night")
@@ -693,11 +695,21 @@ private struct ShelfSettingsSheet:View {
                     Image(systemName:"chevron.right").font(.system(size:12,weight:.semibold)).foregroundStyle(.tertiary)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).padding(.vertical,13)
+            Divider()
+            Button { showClean=true } label:{
+                HStack {
+                    Label("书名清理",systemImage:"scissors").font(.system(size:15,weight:.medium))
+                    Spacer()
+                    Text(keywordCount > 0 ? "已设 \(keywordCount) 个词":"未设置").font(.system(size:13)).foregroundStyle(.secondary)
+                    Image(systemName:"chevron.right").font(.system(size:12,weight:.semibold)).foregroundStyle(.tertiary)
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain).padding(.vertical,13)
             Text("开启后书架以三列封面墙展示；关闭恢复列表。")
                 .font(.system(size:12)).foregroundStyle(.secondary).padding(.top,10)
             Spacer(minLength:0)
         }.padding(.horizontal,20).padding(.bottom,10)
         .sheet(isPresented:$showCovers) { CoverFixSheet() }
+        .sheet(isPresented:$showClean) { TitleCleanSheet() }
     }
 }
 

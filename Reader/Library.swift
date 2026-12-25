@@ -203,7 +203,11 @@ enum Disk {
             let copy=try? staged(url)
             defer { if let copy { try? FileManager.default.removeItem(at:copy.deletingLastPathComponent()) } }
             let source=copy ?? url
-            let (book,chapters) = try await Task.detached { try LocalFile.readBook(source) }.value
+            let parsed = try await Task.detached { try LocalFile.readBook(source) }.value
+            var book = parsed.0
+            let chapters = parsed.1
+            // 按用户设置的「书名清理」关键词删掉书名里的词和符号
+            book.title = TitleClean.apply(book.title)
             do { try store(book,chapters) }
             catch { Disk.discard(book);throw error }
             // 导入成功后后台尝试微信读书精确匹配封面；没有 Key 或匹配不到时静默跳过，不打扰。
@@ -376,7 +380,10 @@ extension Library {
                     let bytes=try LocalFile.file(url,limit:150_000_000)
                     let digest=LocalFile.hash(bytes)
                     if hashes.contains(digest) { return nil }
-                    let (book,chapters)=try LocalFile.readBook(url,bytes:bytes,digest:digest)
+                    let parsed=try LocalFile.readBook(url,bytes:bytes,digest:digest)
+                    var book=parsed.0
+                    let chapters=parsed.1
+                    book.title=TitleClean.apply(book.title)
                     do {try Disk.save(chapters,book.dataID)}
                     catch {Disk.discard(book);throw error}
                     return book
