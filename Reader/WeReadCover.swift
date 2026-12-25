@@ -216,6 +216,20 @@ enum CoverSkip {
     }
 }
 
+/// 自动加载门槛（百分比）。100 = 仅完全匹配；低于 100 时，匹配度达到门槛的候选直接写入。
+enum CoverAuto {
+    private static let key = "cover.auto.threshold"
+    static let options: [Int] = [100, 90, 85, 80, 75, 70]
+    static var threshold: Int {
+        get {
+            guard let v = UserDefaults.standard.object(forKey: key) as? Int else { return 100 }
+            return options.contains(v) ? v : 100
+        }
+        set { UserDefaults.standard.set(newValue, forKey: key) }
+    }
+    static func label(_ value: Int) -> String { value >= 100 ? "仅完全匹配" : "匹配度 ≥ \(value)%" }
+}
+
 @MainActor
 enum CoverFill {
     enum Status { case pending, notFound, failed }
@@ -273,7 +287,9 @@ extension Library {
             do {
                 let found = try await WeReadAPI.search(key: key, keyword: book.title.clean)
                 let ranked = CoverMatch.rank(found, title: book.title, author: book.author)
-                if let best = ranked.first(where: { $0.exact }) {
+                let threshold = CoverAuto.threshold
+                let hit = ranked.first(where: { $0.exact || (threshold < 100 && $0.score * 100 >= Double(threshold)) })
+                if let best = hit {
                     var url = best.book.cover
                     if let info = try? await WeReadAPI.info(key: key, bookId: best.book.bookId), !info.cover.isEmpty { url = info.cover }
                     if !url.isEmpty {
@@ -481,6 +497,7 @@ struct CoverFixSheet: View {
     @State private var editingKey = false
     @State private var running = false
     @State private var summary = ""
+    @State private var threshold = CoverAuto.threshold
     @State private var picker: Book?
 
     private var missing: [Book] { library.state.books.filter { $0.coverFile == nil } }
@@ -550,10 +567,19 @@ struct CoverFixSheet: View {
 
     private var autoSection: some View {
         VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("自动加载门槛").font(.system(size: 14, weight: .medium))
+                Spacer()
+                Picker("自动加载门槛", selection: $threshold) {
+                    ForEach(CoverAuto.options, id: \.self) { v in Text(CoverAuto.label(v)).tag(v) }
+                }.labelsHidden().disabled(running)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
             Button { Task { @MainActor in await runAuto() } } label: {
                 HStack(spacing: 8) {
                     if running { ProgressView().controlSize(.small) }
-                    Text(running ? "正在匹配…" : (missing.isEmpty ? "所有书都有封面了" : "自动精确匹配（缺 \(missing.count) 本）"))
+                    Text(running ? "正在匹配…" : (missing.isEmpty ? "所有书都有封面了" : (threshold >= 100 ? "自动精确匹配（缺 \(missing.count) 本）" : "按 ≥\(threshold)% 自动匹配（缺 \(missing.count) 本）")))
                         .font(.system(size: 15, weight: .semibold))
                 }
                 .frame(maxWidth: .infinity, minHeight: 46)
@@ -564,12 +590,17 @@ struct CoverFixSheet: View {
             .background(running || missing.isEmpty ? Color.primary.opacity(0.07) : Color.accentInk, in: Capsule())
             .disabled(running || missing.isEmpty)
             if !summary.isEmpty { Text(summary).font(.footnote).foregroundStyle(.secondary) }
-            Text("只自动写入书名、作者都完全对得上的封面；其余列在下面，点一本手动挑。").font(.system(size: 12)).foregroundStyle(.secondary)
+            Text(threshold >= 100
+                 ? "只自动写入书名、作者都完全对得上的封面；其余列在下面，点一本手动挑。"
+                 : "匹配度 ≥ \(threshold)% 的候选会直接写入（同分取书城排序第一）。门槛越低越容易配错，写入前可先在书籍详情里预览效果；不合适的在下面手动改。")
+                .font(.system(size: 12)).foregroundStyle(.secondary)
             if !running {
                 Button("更换 API Key") { keyDraft = ""; summary = ""; editingKey = true }
                     .font(.footnote).buttonStyle(.plain).foregroundStyle(Color.accentInk)
             }
-        }.padding(.vertical, 8)
+        }
+        .padding(.vertical, 8)
+        .onChange(of: threshold) { _, value in CoverAuto.threshold = value }
     }
 
     private var missingList: some View {
