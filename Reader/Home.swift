@@ -444,6 +444,7 @@ struct BookDetails:View {
     @State private var coverOptions=false
     @State private var showPhotos=false
     @State private var photo:PhotosPickerItem?
+    @State private var weRead=false
     var body:some View {
         BookPage(title:book.title,author:book.author,busy:working) { width in
             Cover(book:book).frame(width:width)
@@ -466,7 +467,13 @@ struct BookDetails:View {
         .confirmationDialog("更换封面",isPresented:$coverOptions,titleVisibility:.visible) {
             Button("从相册选取") { showPhotos=true }
             Button("从文件中选取") { picking=true }
+            Button("从微信读书找封面") { weRead=true }
             if book.coverFile != book.originalCover { Button("恢复原封面") { updateCover(book.originalCover) } }
+        }
+        .sheet(isPresented:$weRead) {
+            WeReadCoverPicker(title:book.title,author:book.author) { file in
+                updateCover(file); notice="封面已更新"
+            }
         }
         .interactiveDismissDisabled(working)
         .photosPicker(isPresented:$showPhotos,selection:$photo,matching:.images)

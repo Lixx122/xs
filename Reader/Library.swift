@@ -206,6 +206,8 @@ enum Disk {
             let (book,chapters) = try await Task.detached { try LocalFile.readBook(source) }.value
             do { try store(book,chapters) }
             catch { Disk.discard(book);throw error }
+            // 导入成功后后台尝试微信读书精确匹配封面；没有 Key 或匹配不到时静默跳过，不打扰。
+            if book.coverFile == nil { Task { @MainActor in await autoFillCovers(only:[book.id]) } }
         } catch { message="导入失败：" + error.localizedDescription }
     }
     private func staged(_ url:URL) throws -> URL {
@@ -385,5 +387,7 @@ extension Library {
             }catch { failed+=1 }
         }
         message=scan.0.isEmpty && failed==0 ? "没有找到支持的书籍文件" : "已导入 \(added) 本，跳过重复 \(duplicates) 本，失败 \(failed) 项。"
+        // 文件夹批量导入后，后台把所有缺封面的书过一遍精确匹配。
+        if added > 0 { Task { @MainActor in await autoFillCovers() } }
     }
 }

@@ -620,7 +620,7 @@ struct Shelf: View {
         .sheet(isPresented:$settingsOpen) {
             ShelfSettingsSheet(wall:$wallMode,mode:$mode,order:$order)
                 #if os(iOS)
-                .presentationDetents([.height(340)])
+                .presentationDetents([.height(420)])
                 .presentationDragIndicator(.visible)
                 #endif
         }
@@ -645,7 +645,10 @@ private struct ShelfSettingsSheet:View {
     @Binding var wall:Bool
     @Binding var mode:AppAppearance
     @Binding var order:Int
+    @Environment(Library.self) private var library
     @Environment(\.dismiss) private var dismiss
+    @State private var showCovers=false
+    private var missingCount:Int { library.state.books.filter { $0.coverFile == nil }.count }
     private var appearance:Binding<AppAppearance> {
         Binding(get:{ mode },set:{ choice in
             UserDefaults.standard.removeObject(forKey:"reader.night")
@@ -681,10 +684,20 @@ private struct ShelfSettingsSheet:View {
                     Text("最近阅读").tag(0); Text("书名").tag(1); Text("加入顺序").tag(2)
                 }.labelsHidden()
             }.padding(.vertical,8)
+            Divider()
+            Button { showCovers=true } label:{
+                HStack {
+                    Label("封面补全",systemImage:"photo.on.rectangle.angled").font(.system(size:15,weight:.medium))
+                    Spacer()
+                    Text(missingCount > 0 ? "缺 \(missingCount) 本":"已全部有封面").font(.system(size:13)).foregroundStyle(.secondary)
+                    Image(systemName:"chevron.right").font(.system(size:12,weight:.semibold)).foregroundStyle(.tertiary)
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain).padding(.vertical,13)
             Text("开启后书架以三列封面墙展示；关闭恢复列表。")
                 .font(.system(size:12)).foregroundStyle(.secondary).padding(.top,10)
             Spacer(minLength:0)
         }.padding(.horizontal,20).padding(.bottom,10)
+        .sheet(isPresented:$showCovers) { CoverFixSheet() }
     }
 }
 
