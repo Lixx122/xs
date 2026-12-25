@@ -12,16 +12,18 @@ enum WeReadKey {
          kSecAttrService as String: service,
          kSecAttrAccount as String: account]
     }
+    private static let fallback = "cover.key.fallback"   // 钥匙串不可用（重签名/描述文件异常）时的本机兜底
     static func load() -> String? {
         var query = base
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let text = String(data: data, encoding: .utf8),
-              !text.isEmpty else { return nil }
-        return text
+        if SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+           let data = item as? Data,
+           let text = String(data: data, encoding: .utf8),
+           !text.isEmpty { return text }
+        let saved = (UserDefaults.standard.string(forKey: fallback) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return saved.isEmpty ? nil : saved
     }
     @discardableResult
     static func save(_ value: String) -> Bool {
@@ -31,9 +33,17 @@ enum WeReadKey {
         var query = base
         query[kSecValueData as String] = Data(clean.utf8)
         query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
+        if SecItemAdd(query as CFDictionary, nil) == errSecSuccess {
+            UserDefaults.standard.removeObject(forKey: fallback)
+            return true
+        }
+        UserDefaults.standard.set(clean, forKey: fallback)
+        return true
     }
-    static func clear() { SecItemDelete(base as CFDictionary) }
+    static func clear() {
+        SecItemDelete(base as CFDictionary)
+        UserDefaults.standard.removeObject(forKey: fallback)
+    }
 }
 
 // MARK: - 数据模型
@@ -89,11 +99,7 @@ enum WeReadAPI {
         return ""
     }
 
-    /// 书城搜索（电子书）。keyword 只用书名，别拼作者：实测拼作者会把相关度带偏。
-    static func search(key: String, keyword: String) async throws -> [WeReadBook] {
-        let dict = try await call("/store/search", ["keyword": keyword, "scope": 10, "count": 10, "context": "本地书库匹配封面"], key: key)
-        var books: [WeReadBook] = []
-        var seen = Set<String>()
+    private static func parse(_ dict: [String: Any], into books: inout [WeReadBook], seen: inout Set<String>) {
         for group in dict["results"] as? [[String: Any]] ?? [] {
             for item in group["books"] as? [[String: Any]] ?? [] {
                 guard let info = item["bookInfo"] as? [String: Any] else { continue }
@@ -108,6 +114,24 @@ enum WeReadAPI {
                                         publisher: ""))
             }
         }
+    }
+
+    /// 同时搜电子书（scope 10）和网文小说（scope 16）：起点等平台的网文在微信读书归在网文分类里。
+    /// keyword 只用书名，别拼作者：实测拼作者会把相关度带偏。
+    static func search(key: String, keyword: String) async throws -> [WeReadBook] {
+        var books: [WeReadBook] = []
+        var seen = Set<String>()
+        var lastError: Error?
+        for (index, scope) in [10, 16].enumerated() {
+            if index > 0 { try? await Task.sleep(for: .milliseconds(300)) }
+            do {
+                let dict = try await call("/store/search", ["keyword": keyword, "scope": scope, "count": 10, "context": "本地书库匹配封面"], key: key)
+                parse(dict, into: &books, seen: &seen)
+            } catch {
+                lastError = error
+            }
+        }
+        if books.isEmpty, let lastError { throw lastError }
         return books
     }
 
@@ -144,10 +168,33 @@ enum CoverMatch {
 
     /// 比较用归一化：先去括号注释（版本/册数），再走 App 自带的 normalizedTitle（全半角、繁简、去标点），最后去掉版本噪音词。
     static func norm(_ raw: String) -> String {
-        let stripped = raw.replacingOccurrences(of: "[（(\\[【][^）)\\]】]{0,16}[）)\\]】]", with: " ", options: .regularExpression)
-        var s = stripped.normalizedTitle
+        var s = raw.replacingOccurrences(of: "[（(\\[【][^）)\\]】]{0,16}[）)\\]】]", with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "全[一二三四五六七八九十百\\d]+[册卷部]", with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: "第[一二三四五六七八九十百\\d]+[部卷册集季]", with: "", options: .regularExpression)
+        s = s.normalizedTitle
         for w in noise { s = s.replacingOccurrences(of: w, with: "") }
         return s
+    }
+
+    /// 作者归一化：去括号注释，多个作者只取第一个，去掉「作者 / 著 / 译」等角色词。
+    static func authorNorm(_ raw: String) -> String {
+        var s = raw.replacingOccurrences(of: "[（(\\[【][^）)\\]】]{0,16}[）)\\]】]", with: " ", options: .regularExpression)
+        for sep in ["/", "、", "，", ",", ";", "；", "&"] {
+            if let r = s.range(of: sep), r.lowerBound > s.startIndex { s = String(s[..<r.lowerBound]) }
+        }
+        s = s.normalizedTitle
+        for w in ["作者", "原著", "原作", "编著", "主编", "著", "编", "译"] { s = s.replacingOccurrences(of: w, with: "") }
+        return s
+    }
+
+    /// 主标题：去掉冒号、破折号后的副标题，用来二次搜索。
+    static func mainTitle(_ raw: String) -> String {
+        var cut = raw.endIndex
+        for sep in ["：", ":", "——", "—", " - ", " – "] {
+            if let r = raw.range(of: sep), r.lowerBound < cut { cut = r.lowerBound }
+        }
+        let head = String(raw[..<cut]).trimmingCharacters(in: .whitespaces)
+        return head.count >= 2 ? head : raw
     }
 
     static func dice(_ a: String, _ b: String) -> Double {
@@ -181,10 +228,10 @@ enum CoverMatch {
 
     /// 精确 = 归一化书名完全相等 且（本地没有作者 或 作者相似度 ≥ 0.8）。同分时保持书城返回顺序。
     static func rank(_ candidates: [WeReadBook], title: String, author: String) -> [WeReadCandidate] {
-        let lt = norm(title), la = norm(author)
+        let lt = norm(title), la = authorNorm(author)
         var scored: [(Int, WeReadCandidate)] = []
         for (i, c) in candidates.enumerated() {
-            let ct = norm(c.title), ca = norm(c.author)
+            let ct = norm(c.title), ca = authorNorm(c.author)
             let ts = titleSimilarity(lt, ct)
             let asim = authorSimilarity(la, ca)
             let total: Double
@@ -214,6 +261,16 @@ enum CoverSkip {
     static func remove(_ id: String) {
         var s = ids(); s.remove(id); UserDefaults.standard.set(Array(s), forKey: key)
     }
+}
+
+/// 已经自动尝试过的书（避免每次启动重复请求；手动按钮 force 可重试）。
+enum CoverTried {
+    private static let key = "cover.tried.v1"
+    static func ids() -> Set<String> { Set(UserDefaults.standard.stringArray(forKey: key) ?? []) }
+    static func add(_ id: String) {
+        var s = ids(); s.insert(id); UserDefaults.standard.set(Array(s), forKey: key)
+    }
+    static func reset() { UserDefaults.standard.removeObject(forKey: key) }
 }
 
 /// 自动加载门槛（百分比）。100 = 仅完全匹配；低于 100 时，匹配度达到门槛的候选直接写入。
@@ -270,32 +327,46 @@ extension Library {
         return try Disk.saveCover(jpeg)
     }
 
-    /// 自动精确匹配：只给「书名 + 作者完全对得上」的书写入封面，其余只记录状态，绝不猜。
+    /// 自动匹配：书名 + 作者对得上（或匹配度达到门槛）就写入封面，其余只记录状态，绝不乱猜。
     /// ids 为 nil 时处理书架上所有缺封面的书；没有 Key 时静默跳过。
+    /// force 为 false 时跳过之前已尝试过的书；force 为 true 全部重试。
     @discardableResult
-    func autoFillCovers(only ids: Set<String>? = nil) async -> CoverFill.Report {
+    func autoFillCovers(only ids: Set<String>? = nil, force: Bool = false) async -> CoverFill.Report {
         var report = CoverFill.Report()
         guard !CoverFill.running, let key = WeReadKey.load() else { return report }
         CoverFill.running = true
         defer { CoverFill.running = false }
         let skip = CoverSkip.ids()
+        let tried = CoverTried.ids()
+        let threshold = CoverAuto.threshold
         let targets = state.books.filter { b in
-            b.coverFile == nil && !skip.contains(b.id) && !CoverMatch.norm(b.title).isEmpty && (ids == nil || ids!.contains(b.id))
+            b.coverFile == nil && !skip.contains(b.id) && !CoverMatch.norm(b.title).isEmpty
+                && (ids == nil || ids!.contains(b.id)) && (force || !tried.contains(b.id))
         }
         for (i, book) in targets.enumerated() {
             if Task.isCancelled { break }
             do {
-                let found = try await WeReadAPI.search(key: key, keyword: book.title.clean)
-                let ranked = CoverMatch.rank(found, title: book.title, author: book.author)
-                let threshold = CoverAuto.threshold
-                let hit = ranked.first(where: { $0.exact || (threshold < 100 && $0.score * 100 >= Double(threshold)) })
-                if let best = hit {
+                var found = try await WeReadAPI.search(key: key, keyword: book.title.clean)
+                var ranked = CoverMatch.rank(found, title: book.title, author: book.author)
+                // 第一轮没达标：去掉副标题（冒号/破折号之后）用主标题再搜一次
+                if !ranked.contains(where: { qualifies($0, threshold) }) {
+                    let main = CoverMatch.mainTitle(book.title)
+                    if CoverMatch.norm(main) != CoverMatch.norm(book.title) {
+                        try? await Task.sleep(for: .milliseconds(300))
+                        if let more = try? await WeReadAPI.search(key: key, keyword: main) {
+                            found = mergeBooks(found, more)
+                            ranked = CoverMatch.rank(found, title: book.title, author: book.author)
+                        }
+                    }
+                }
+                if let best = ranked.first(where: { qualifies($0, threshold) }) {
                     var url = best.book.cover
                     if let info = try? await WeReadAPI.info(key: key, bookId: best.book.bookId), !info.cover.isEmpty { url = info.cover }
                     if !url.isEmpty {
                         let file = try await storeWeReadCover(url: url)
                         setCoverFile(file, for: book.id)
                         CoverFill.statuses[book.id] = nil
+                        CoverTried.add(book.id)
                         report.filled += 1
                     } else {
                         CoverFill.statuses[book.id] = .failed
@@ -303,9 +374,11 @@ extension Library {
                     }
                 } else if ranked.isEmpty {
                     CoverFill.statuses[book.id] = .notFound
+                    CoverTried.add(book.id)
                     report.notFound += 1
                 } else {
                     CoverFill.statuses[book.id] = .pending
+                    CoverTried.add(book.id)
                     report.pending += 1
                 }
             } catch {
@@ -315,6 +388,17 @@ extension Library {
             if i < targets.count - 1 { try? await Task.sleep(for: .milliseconds(600)) }
         }
         return report
+    }
+
+    private func qualifies(_ c: WeReadCandidate, _ threshold: Int) -> Bool {
+        c.exact || (threshold < 100 && c.score * 100 >= Double(threshold))
+    }
+
+    private func mergeBooks(_ a: [WeReadBook], _ b: [WeReadBook]) -> [WeReadBook] {
+        var seen = Set(a.map { $0.bookId })
+        var out = a
+        for x in b where !seen.contains(x.bookId) { seen.insert(x.bookId); out.append(x) }
+        return out
     }
 }
 
@@ -560,6 +644,7 @@ struct CoverFixSheet: View {
             keyDraft = ""
             editingKey = false
             summary = ""
+            Task { @MainActor in await runAuto() }
         } else {
             summary = "Key 不能为空"
         }
@@ -644,7 +729,7 @@ struct CoverFixSheet: View {
     private func runAuto() async {
         guard !running else { return }
         running = true
-        let report = await library.autoFillCovers()
+        let report = await library.autoFillCovers(force: true)
         running = false
         summary = report.summary
     }

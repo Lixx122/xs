@@ -689,7 +689,7 @@ private struct ShelfSettingsSheet:View {
                 HStack {
                     Label("封面补全",systemImage:"photo.on.rectangle.angled").font(.system(size:15,weight:.medium))
                     Spacer()
-                    Text(missingCount > 0 ? "缺 \(missingCount) 本":"已全部有封面").font(.system(size:13)).foregroundStyle(.secondary)
+                    Text(WeReadKey.load() == nil ? "未设置 Key" : (missingCount > 0 ? "缺 \(missingCount) 本":"已全部有封面")).font(.system(size:13)).foregroundStyle(.secondary)
                     Image(systemName:"chevron.right").font(.system(size:12,weight:.semibold)).foregroundStyle(.tertiary)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).padding(.vertical,13)

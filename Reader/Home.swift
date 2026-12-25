@@ -147,6 +147,8 @@ struct Home:View {
             }
         }
         .tint(.accentInk)
+        // 启动后后台把还没尝试过的缺封面书自动匹配一轮（没设 Key 时静默跳过）
+        .task { _ = await library.autoFillCovers() }
         // 从系统「分享 → 阅读 / 其他应用打开」或文件 App 打开书籍时接收文件 URL 并导入书架
         .onOpenURL { url in openIncoming(url) }
         .overlay { if library.busy { ImportStatus(message:library.importStatus).transition(.opacity) } }
